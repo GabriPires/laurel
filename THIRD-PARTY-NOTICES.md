@@ -7,6 +7,7 @@ Laurel is licensed under the GNU General Public License, version 2 or (at your o
 | Component | Where | License |
 |---|---|---|
 | Cinzel, Figtree and JetBrains Mono fonts (Latin subsets from Google Fonts) | `app/ui/fonts/` | SIL Open Font License 1.1 (`app/ui/fonts/OFL-*.txt`) |
+| Pictures of games in the README's images: ARC Raiders, Balatro, Deadlock and Overwatch | `docs/images/` | They belong to the games' owners and only show Laurel in use; Laurel's license does not cover them |
 | Declarations of the libobs C API, written by hand from the OBS Studio headers | `engine/src/obs/ffi.rs` | OBS Studio is GPL-2.0-or-later |
 
 Laurel's own icons (`app/icons/`) are drawn by `tools/make-icons.mjs`.
@@ -118,4 +119,4 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Trademarks
 
-Laurel is an independent project. It is not affiliated with, endorsed by or sponsored by Medal B.V.; "Medal" and "Medal.tv" are names and marks of their owner, used here only to describe the functional reference of this project. OBS Studio is a project of the OBS Project; its name appears here only to credit the libraries Laurel uses. Game names that appear in the documentation belong to their owners.
+Laurel is an independent project. It is not affiliated with, endorsed by or sponsored by Medal B.V.; "Medal" and "Medal.tv" are names and marks of their owner, used here only to describe the functional reference of this project. OBS Studio is a project of the OBS Project; its name appears here only to credit the libraries Laurel uses. Game names and pictures that appear in the documentation belong to their owners.

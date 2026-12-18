@@ -1,90 +1,109 @@
 # Laurel
 
-**A free, open-source game clip recorder for Windows. No ads, no paywall, no account: every feature is included.**
+*[Em português](README.pt-BR.md)*
 
-Laurel keeps the last seconds of the game you are playing and saves them as a clip when you press a hotkey. It finds your games on its own, records their sound apart from your microphone, and keeps everything on your PC, in a library where you trim, keep and share your clips.
+**A free, open-source game clip recorder for Windows. No ads, no account, and every feature is included.**
 
-> **Status: release candidate.** Laurel 0.1.0-rc.18 is a pre-release for a test with friends: an installer for Windows 10 (2004 or later) and 11, 64-bit, that updates itself, in English or Brazilian Portuguese. It is not signed yet, so Windows SmartScreen warns before it runs. The test guide, in Portuguese, is in [`docs/teste-dos-amigos.md`](docs/teste-dos-amigos.md).
+Laurel keeps the last seconds of the game you are playing. When something good happens, press **F8** and it becomes a clip. Laurel finds your games by itself, records the game's sound separately from your voice, and keeps everything on your PC.
 
-*Resumo em português mais abaixo.*
+![Laurel's library, with clips and screenshots of Balatro, ARC Raiders, Deadlock and Overwatch grouped by day](docs/images/library.en.webp)
 
-## What it does today
+- **No setup before you play.** Laurel finds the games from Steam, Epic, Riot and Xbox, and some from elsewhere, such as Minecraft. It starts to record when a game opens and stops when it closes. If it misses one, you can add it.
+- **Your voice on its own track.** Each clip has a track with the game's sound, another with your microphone, and one with both. Discord and music stay out, unless you want them in.
+- **Clips of your Steam achievements.** When you unlock one that few players have, Laurel saves the clip by itself.
+- **A library to find clips later.** Search, filter by game, put tags on clips, and use **Keep** on the ones that the size limit must not remove.
 
-- **Clips with one key.** A replay buffer holds the last 30 seconds at 60 fps; F8 saves a clip and Shift+F8 a screenshot. The hotkeys work in exclusive fullscreen, the game still gets the key, and mouse side buttons can be used too.
-- **Finds your games.** Laurel reads the games installed through Steam, Epic Games, Riot and Xbox, plus a curated list and the games you add yourself. It starts capturing when a game opens and stops when it closes. There is no capture source to pick.
-- **Game audio and your voice, apart.** The game's own sound (not Discord or music) and the microphone go on separate tracks, with a mix on the first one.
-- **Captures that hold up.** Game capture through OBS Studio's hook, a window capture fallback, an offer to restart as administrator for games that need it, and an optional screen recording when no game is open (off by default).
-- **A library made for clips.** Clips and screenshots grouped by day, filtered by game, searched and sorted; a muted preview when the pointer rests on a clip; Keep to protect a clip from the size limit; several items selected at once; Delete to Recently deleted, with Undo, where items wait 1 to 30 days before they go for good.
-- **A viewer with a trim.** Laurel's own player, a timeline of frames with two handles, frame-exact cuts (a fast copy or an exact re-encode), copy the file to paste it in Discord, or show it in its folder.
-- **Clips of your Steam achievements.** While a Steam game is recorded, Laurel can save a clip by itself when you unlock an achievement: any, rare (under 10% of players) or ultra rare (under 5%), with games left out on request. The library marks these clips with a trophy and filters them.
-- **Stays out of the way.** Notices over the game, sounds, start with Windows, a tray icon that shows whether Laurel is recording, a storage limit and a pause when the disk is almost full.
+![The viewer, with the trim of a Balatro clip around the moment an achievement was unlocked](docs/images/trim.en.webp)
 
-## How it is built
+**Trim and share.** Drag the two handles to the part you want and save it. **Copy file** copies the clip, so you can paste it into Discord.
 
-| Part | What it is |
-|---|---|
-| `engine/` | `laurel-engine`: the recording engine, written in Rust on top of OBS Studio's **libobs**. It runs headless and talks JSON-RPC over stdio. |
-| `app/` | `laurel-app`: the desktop app in Rust and **Tauri 2** (WebView2 UI). Tray, game detection, hotkeys (Raw Input), overlay, library (SQLite) and trims (FFmpeg). |
-| `steam/` | `laurel-steam`: a small helper under the **MIT license**, apart from the GPL code. While a Steam game runs, it loads the Steam API library already on the PC (the game's own `steam_api64.dll`, or another installed game's) and reports new achievement unlocks to the app. Laurel ships nothing from Valve. |
-| `tools/` | Build, packaging and test scripts. |
-| `poc/` | Throwaway feasibility spikes. |
+![The viewer, with the tags of an ARC Raiders clip open](docs/images/tags.en.webp)
 
-Laurel never uses an installed OBS Studio: `tools/obs-runtime.py` stages its own minimal runtime from the official OBS Studio 32.1.2 release, checked against a pinned SHA-256, with only the plugins the engine loads.
+**Tags.** Laurel comes with 12, such as **Clutch**, **Funny** and **Fail**, and you can create your own.
+
+## Download
+
+**Laurel 1.0, the first stable version, is on its way.** Until then, the versions on the **[releases page](https://github.com/GabriPires/laurel/releases)** are test versions, marked **Pre-release**. They work, but you may find bugs.
+
+**Before you download:**
+
+- You need Windows 10 (version 2004 or newer) or Windows 11, 64-bit.
+- **The installer is not signed**, so Windows shows a warning before it opens. Step 3 below gets you past it.
+- **Smart App Control may keep Laurel from opening.** If it is on in your Windows 11, read [Known limits](#known-limits) first.
+- **Laurel was only tested on NVIDIA graphics cards.** If yours is AMD or Intel, [tell us how it runs](https://github.com/GabriPires/laurel/issues/new?template=3-amd-intel.yml).
+
+**To install:**
+
+1. On the [releases page](https://github.com/GabriPires/laurel/releases), open the newest version.
+2. Under **Assets**, download the file that ends in `_x64-setup.exe`.
+3. Open it. If **Windows protected your PC** shows up, click **More info** and then **Run anyway**.
+4. Follow the installer's steps. Laurel is installed only for your user. Windows asks for administrator permission only if your PC does not have the Microsoft Visual C++ Runtime, which Laurel needs to record.
+
+To check the file before you open it, compare its SHA-256 with the one on the version's page. In PowerShell, in the folder you downloaded it to: `Get-FileHash .\Laurel_*_x64-setup.exe`
+
+## How to use
+
+1. **Open a game.** At the top of Laurel's window, **Waiting for a game** changes to **Recording**, with the name of the game.
+2. **Press F8** to save a clip of the last 30 seconds, or **Shift+F8** to take a screenshot. A sound tells you it worked.
+3. **Open Laurel** to see, trim and share your clips. They are also in the **Laurel** folder, inside your **Videos** folder.
+
+When you close the window, Laurel keeps running in the tray, next to the clock. To close it for good, right-click its icon there and choose **Quit**.
+
+You can change the hotkeys, the length of the clips, the video quality, the microphone and the folder in **Settings**. Laurel uses up to 50 GB, and then removes the oldest clips and screenshots that you did not mark with **Keep**; the limit is in **Settings > Storage**.
+
+New versions show up in Laurel itself, and are installed only when you click **Install and restart**. To uninstall, use the list of installed apps in Windows: your clips stay.
+
+The [usage guide](docs/guia-de-uso.md) explains all of it step by step, in Portuguese for now.
+
+## Known limits
+
+- **The installer is not signed.** Nothing in the file tells Windows who made it, and that is why the warning shows up. Download Laurel only from the [releases page](https://github.com/GabriPires/laurel/releases) of this repository.
+- **Smart App Control may block Laurel.** The **Windows Security** app shows whether this protection of Windows 11 is on. When it is, it blocks unsigned programs that it does not know, and there is no way to allow only one program. If it blocks Laurel, Laurel will not work on that PC for now. Do not turn the protection off because of Laurel.
+- **Only tested on NVIDIA.** Laurel was made to record on AMD and Intel cards too, but nobody has told us yet how it runs on them. [A report](https://github.com/GabriPires/laurel/issues/new?template=3-amd-intel.yml) helps even if everything went well.
+
+## Privacy
+
+Laurel has no account, no ads and no telemetry of its own. Your clips, your voice and your settings stay on your PC.
+
+While it runs, Laurel asks GitHub whether there is a new version and, if the clips of Steam achievements are on, asks Valve how rare the achievements of your game are. You can turn both off. Microsoft Edge WebView2, the part of Windows that draws Laurel's window, also makes requests of its own to Microsoft, and Laurel has no option to turn those off. The [privacy page](PRIVACY.md) says who receives each request and what we know about what it carries.
+
+## Help
+
+- **Something went wrong:** see the [common problems](docs/guia-de-uso.md#problemas-comuns), in Portuguese, or fill in the [problem form](https://github.com/GabriPires/laurel/issues/new?template=1-problem.yml).
+- **You have an idea:** use the [idea form](https://github.com/GabriPires/laurel/issues/new?template=2-idea.yml).
+- **You found a security flaw:** do not open an issue. [Report it privately](SECURITY.md#security).
+- **You want to help with code:** read [how to contribute](CONTRIBUTING.md) before you write it.
 
 ## Building
 
-Laurel is cross-compiled for Windows (MSVC) from WSL. You need Rust with the `x86_64-pc-windows-msvc` target, `cargo-xwin`, `clang`/`lld`/`llvm`, `make` and `gcc` (for FFmpeg's `configure`), Python 3 and Node.
+Laurel is written in Rust: the recording engine (`engine/`), on OBS Studio's libobs; the app (`app/`), with Tauri 2; and a small helper for the Steam achievements (`steam/`). It is built for Windows from Linux, in WSL 2. You need Rust, `clang`, `lld`, `llvm`, `make`, `gcc` and Python 3.
 
 ```bash
 rustup target add x86_64-pc-windows-msvc
 cargo install --locked cargo-xwin
 
-# Build the engine, stage the OBS runtime and run it once
-tools/winrun.sh engine --obs -- <work-dir>
-
-# Build and start the app (it finds the engine staged above)
-tools/winrun.sh app
-
-# The self-contained Laurel folder and a zip of it
+# Laurel in a folder of its own, ready to run, and a zip of it
 tools/package.sh
 
-# The Windows installer (NSIS), and its test on a clean Windows in Windows Sandbox
+# The installer
 cargo install tauri-cli --version "^2" --locked
 tools/installer.sh
-tools/sandboxtest.sh
+
+# While you change the code: build one part and run it, the engine first
+tools/winrun.sh engine --obs -- <work-dir>
+tools/winrun.sh app
 ```
 
-`tools/winrun.sh` builds, copies the result to `%USERPROFILE%\laurel-dev\` and runs it on Windows. Trims and thumbnails use a small `ffmpeg.exe` (about 0.3 MB) that `tools/ffmpeg-build.py` builds from the official FFmpeg 7.1.1 release, checked against a pinned SHA-256, and links to the FFmpeg libraries already in the OBS runtime; `tools/winrun.sh engine --obs` and `tools/package.sh` put it next to the engine (`LAUREL_FFMPEG` points the app to another one). `tools/winrun.sh app -- --selftest` runs the app's scripted self-test (it types F13, F14 and F16 into the focused window, so run it when you are not playing).
+The result goes to `%USERPROFILE%\laurel-dev`. The scripts download the official OBS Studio 32.1.2 and FFmpeg 7.1.1 releases and check their SHA-256; Laurel does not use an OBS Studio you have installed. The top of each script says what it does and which options it has.
 
-`tools/installer.sh` builds `Laurel_<version>_x64-setup.exe` with Tauri's NSIS bundler. It installs Laurel for the current user in `%LOCALAPPDATA%\Laurel`, without administrator rights, turns on start with Windows on a fresh install (the app confirms it on its first run), and installs Microsoft's Visual C++ Runtime only when it is missing (that step asks for administrator rights). The uninstaller removes Laurel, its start entry and, when no OBS Studio is installed, the game capture hook it shares with OBS; clips are never removed, and the app's data only when you tick the box. Without `makensis` on the PATH, the script unpacks Ubuntu's `nsis` packages into its cache, without root.
+## Licenses
 
-Laurel updates itself through the Tauri updater: a little after it starts (unless turned off in Settings, About), it asks the public repository's update channel whether a new version exists, and installs it only when you click Install and restart. Packages must carry the project's signature, with the version signed in. `tools/sign-release.sh` signs an installer with the project's private key (it asks for the key's password) and writes the channel's `latest.json`.
+Laurel is under the [GPL-2.0-or-later](LICENSE), except `steam/`, which is under the [MIT license](steam/LICENSE). Third-party software and assets are in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md). The games in the images belong to their owners.
 
-## How the project works
+## Made with AI
 
-- **Documentation first.** Every behavior is written as a spec before it is built, and every decision and test is recorded, in the project's knowledge base (in Brazilian Portuguese). The knowledge base is private for now; this repository holds the product. Code, commits and identifiers are in English.
-- **Medal as a functional reference, clean-room.** Laurel takes the Medal desktop app as its reference for what a clip recorder should do, and writes its own specs from that. No Medal code, assets or data are in this repository or in Laurel. Laurel does not modify or unlock the official client and does not use Medal's API or cloud.
-- **Built with AI agents.** The code and the documentation are written with AI coding agents (Claude Code), guided and tested by the project owner.
-- **Local-first.** No account, no server, no third-party telemetry. Sharing happens by exporting files.
+The code and the texts of Laurel are written with AI coding agents (Claude Code), guided and tested by the owner of the project.
 
-## Roadmap
+## Medal
 
-1. **Now (Phase 4, MVP):** stage 6, with encoders for NVIDIA, AMD, Intel and the CPU, the default audio track (game only; game and microphone; all PC sound and microphone), a small FFmpeg, and an installer with a clean uninstall. Then a test with friends.
-2. **Phase 5, parity:** the features of the reference app that fit Laurel, starting with a vertical (TikTok-style) export.
-3. **Phase 6:** first release and community.
-
-## License
-
-GPL-2.0-or-later, the same license as libobs (see `LICENSE`), except `steam/` (the Steam helper), which is MIT (see `steam/LICENSE`). Third-party software and assets are listed in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
-
-Laurel is an independent project, not affiliated with, endorsed by or sponsored by Medal B.V.
-
----
-
-## Em português
-
-O **Laurel** é um gravador de clipes para jogos no Windows, gratuito e de código aberto: sem anúncios, sem paywall e sem conta, com todos os recursos liberados. Ele guarda os últimos segundos do jogo e salva um clipe quando você aperta um atalho (F8). Ele encontra os seus jogos sozinho e grava o som do jogo separado do microfone. Tudo fica no seu PC, numa biblioteca com prévia, corte por quadro, seleção de vários itens e uma área de excluídos recentemente, com Desfazer. O Laurel fala português e inglês.
-
-O projeto está em desenvolvimento e em teste com amigos: a 0.1.0-rc.18 é uma pré-release com instalador para Windows, que se atualiza sozinha. A documentação, com specs, decisões e testes, é escrita em português e por enquanto fica numa base privada; este repositório tem o produto. O Medal serve de referência funcional, com sala limpa: nenhum código, recurso ou dado do Medal entra no repositório nem no Laurel. O Laurel não tem nenhuma ligação com a Medal B.V.
-
-Licença: GPL-2.0-or-later.
+The Medal desktop app is the reference for what Laurel does. Laurel has no code, images, sounds or data from Medal, does not change or unlock the Medal app, and does not use its servers. Laurel is an independent project, not affiliated with, endorsed by or sponsored by Medal B.V.

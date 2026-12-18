@@ -19,7 +19,7 @@
   "7 days": "7 dias",
   "A clip when you unlock an achievement in a Steam game, saved about 15 seconds later to show what follows. While the game runs, Laurel reads your achievements through Steam; it never touches the game.": "Um clipe quando você desbloqueia uma conquista num jogo da Steam, salvo uns 15 segundos depois para mostrar o que vem em seguida. Enquanto o jogo roda, o Laurel lê as suas conquistas pela Steam; ele nunca mexe no jogo.",
   "A free game clip recorder: no ads, every feature included.": "Um gravador de clipes de jogos gratuito: sem anúncios e com todos os recursos.",
-  "A little after it starts, Laurel asks GitHub whether a new version exists. That is the only thing it looks up on the internet; nothing about you or your clips is sent.": "Logo depois de abrir, o Laurel pergunta ao GitHub se existe uma versão nova. É a única consulta que ele faz na internet, e nada sobre você ou seus clipes é enviado.",
+  "A little after it starts, Laurel asks GitHub whether a new version exists. Nothing about you or your clips is sent.": "Logo depois de abrir, o Laurel pergunta ao GitHub se existe uma versão nova. Nada sobre você ou seus clipes é enviado.",
   "A new version of Laurel is ready": "Uma nova versão do Laurel está pronta",
   "Achievement": "Conquista",
   "Achievement clip saved": "Clipe de conquista salvo",
@@ -651,5 +651,13 @@
   "They are all in Recently deleted.": {
     "one": "Ele está em Excluídos recentemente.",
     "other": "Todos estão em Excluídos recentemente."
-  }
+  },
+  "Get test versions": "Receber versões de teste",
+  "What's new": "O que mudou",
+  "Could not open your browser. What's new is at {page}": "Não foi possível abrir o navegador. O que mudou está em {page}",
+  "Could not open your browser. The privacy page is at {page}": "Não foi possível abrir o navegador. A página de privacidade está em {page}",
+  "Privacy": "Privacidade",
+  "What goes to the internet, to whom and what you can turn off, what stays on your PC, and what the logs show.": "O que vai para a internet, para quem e o que dá para desligar, o que fica no seu PC e o que os logs mostram.",
+  "Open privacy page": "Abrir página de privacidade",
+  "Test versions come out before everyone gets them and may have errors. Turning this off does not go back to an earlier version: you keep the one you have until a stable version passes it.": "Versões de teste saem antes de chegar a todos e podem ter erros. Desligar não volta a uma versão anterior: você fica com a que tem até uma versão estável passar dela."
 }

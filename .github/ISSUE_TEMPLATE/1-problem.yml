@@ -1,0 +1,74 @@
+name: "Problem / Problema"
+description: "Something in Laurel does not work. / Algo no Laurel não funciona."
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Write in English or Portuguese. **Is it a security flaw?** Do not open an issue: [report it privately](https://github.com/GabriPires/laurel/blob/main/SECURITY.md#security).
+
+        Escreva em português ou em inglês. **É uma falha de segurança?** Não abra uma issue: [relate-a em particular](https://github.com/GabriPires/laurel/blob/main/SECURITY.md#segurança).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: "What happened? / O que aconteceu?"
+      description: "What you did, and what Laurel did. / O que você fez e o que o Laurel fez."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "What did you expect? / O que você esperava?"
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: "Game / Jogo"
+      description: "Leave it empty if it was not in a game. / Deixe em branco se não foi num jogo."
+  - type: input
+    id: graphics-card
+    attributes:
+      label: "Graphics card / Placa de vídeo"
+      description: "Task Manager shows it in the Performance tab. If there are two, write both. / O Gerenciador de Tarefas mostra na aba Desempenho. Se houver duas, escreva as duas."
+      placeholder: "NVIDIA GeForce RTX 3060"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: "Windows version / Versão do Windows"
+      description: "Press Windows+R, type winver and press Enter. / Aperte Windows+R, digite winver e aperte Enter."
+      placeholder: "Windows 11, 25H2"
+    validations:
+      required: true
+  - type: input
+    id: laurel
+    attributes:
+      label: "Laurel version / Versão do Laurel"
+      description: "In Settings > About. If Laurel does not open, see Windows' list of installed apps. / Em Configurações > Sobre. Se o Laurel não abre, veja a lista de aplicativos instalados do Windows."
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        ### Before you attach the logs
+
+        The logs help to find the cause, but they are optional. **Everything in an issue is public, and so are the logs.** They show, among other things, the games you played, some programs and folders, the parts of your PC and your Laurel settings. Your Windows user name is hidden in most cases. See [what the logs show](https://github.com/GabriPires/laurel/blob/main/PRIVACY.md#what-the-logs-show) first.
+
+        To make the file, go to **Settings > Advanced > Save logs to send**. It goes to your Downloads folder.
+
+        ### Antes de anexar os logs
+
+        Os logs ajudam a achar a causa, mas são opcionais. **Tudo numa issue é público, inclusive os logs.** Eles mostram, entre outras coisas, os jogos que você jogou, alguns programas e pastas, as peças do seu PC e as suas configurações do Laurel. O nome do seu usuário do Windows fica escondido na maioria dos casos. Antes, veja [o que os logs mostram](https://github.com/GabriPires/laurel/blob/main/PRIVACY.md#o-que-os-logs-mostram).
+
+        Para gerar o arquivo, vá em **Configurações > Avançado > Salvar logs para enviar**. Ele vai para a pasta Downloads.
+  - type: upload
+    id: logs
+    attributes:
+      label: "Logs (optional) / Logs (opcional)"
+      description: "The .zip that Laurel made. / O .zip que o Laurel gerou."
+    validations:
+      required: false
+      accept: ".zip"

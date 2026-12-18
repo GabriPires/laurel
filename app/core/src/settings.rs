@@ -7,11 +7,11 @@
 //! (quality.encoding, record.replay-buffer), and what the clips' main audio track
 //! mixes (audio.separate-tracks), the microphone switch and device (audio.mic),
 //! the microphone's noise suppression (audio.mic-processing, off by default),
-//! whether Laurel checks for updates (stage 6
-//! plan), the interface language, how long deleted items wait in Recently
-//! deleted (library.trash), and the automatic clips of Steam achievements
-//! (autoclip.steam-achievements). Missing or invalid fields fall back to the
-//! defaults.
+//! whether Laurel checks for updates (stage 6 plan) and whether it offers test
+//! versions too (app.updates, off by default), the interface language, how long
+//! deleted items wait in Recently deleted (library.trash), and the automatic clips
+//! of Steam achievements (autoclip.steam-achievements). Missing or invalid fields
+//! fall back to the defaults.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -79,8 +79,10 @@ pub struct Settings {
     /// Noise suppression on the microphone (spec audio.mic-processing): off, speex
     /// or rnnoise; off by default (owner's decision of 2026-11-07).
     pub mic_noise: String,
-    /// Ask the update channel for a new version a little after each start.
+    /// Ask for a new version a little after each start.
     pub check_updates: bool,
+    /// Offer the test versions too, not only the stable ones (updates.rs).
+    pub test_versions: bool,
     /// system, en or pt-BR (see i18n.rs).
     pub language: String,
     /// Automatic clips (autoclip.steam-achievements): the main switch, the Steam
@@ -142,6 +144,7 @@ impl Default for Settings {
             mic_device: "default".into(),
             mic_noise: "off".into(),
             check_updates: true,
+            test_versions: false,
             language: "system".into(),
             auto_clip: true,
             steam_achievements: true,
@@ -209,6 +212,7 @@ impl Settings {
             mic_device: Some(text("micDevice", &d.mic_device)).filter(|s| !s.is_empty()).unwrap_or(d.mic_device),
             mic_noise: choice("micNoise", &["off", "speex", "rnnoise"], &d.mic_noise),
             check_updates: flag("checkUpdates", d.check_updates),
+            test_versions: flag("testVersions", d.test_versions),
             language: choice("language", LANGUAGES, &d.language),
             auto_clip: flag("autoClip", d.auto_clip),
             steam_achievements: flag("steamAchievements", d.steam_achievements),
@@ -268,6 +272,7 @@ impl Settings {
             "micDevice": self.mic_device,
             "micNoise": self.mic_noise,
             "checkUpdates": self.check_updates,
+            "testVersions": self.test_versions,
             "language": self.language,
             "autoClip": self.auto_clip,
             "steamAchievements": self.steam_achievements,

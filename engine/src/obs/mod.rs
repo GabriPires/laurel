@@ -45,8 +45,8 @@ pub enum AudioEvent {
     Started { source: String },
     /// Not from the log: the app asked for another try of the microphone.
     Retry,
-    /// Not from the log: whether the recorder records a game or the screen now; the
-    /// microphone is open only then (A20 of the stability tests).
+    /// Not from the log: whether the recorder records a game or the screen now and was
+    /// not told to stop; the microphone is open only then (A20 of the stability tests).
     Recording(bool),
     /// Not from the log: the player's microphone switch and device (spec audio.mic).
     Choice { enabled: bool, device: String },

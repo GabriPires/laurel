@@ -134,6 +134,7 @@ extern "system" {
     fn GetLastError() -> u32;
     fn QueryFullProcessImageNameW(process: isize, flags: u32, name: *mut u16, size: *mut u32) -> i32;
     fn CloseHandle(handle: isize) -> i32;
+    fn LocalFree(memory: *mut c_void) -> *mut c_void;
     fn GetUserDefaultUILanguage() -> u16;
     fn GetFileAttributesW(path: *const u16) -> u32;
     fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> isize;
@@ -152,6 +153,7 @@ extern "system" {
 extern "system" {
     fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: isize, path: *mut *mut u16) -> i32;
     fn SHFileOperationW(op: *mut ShFileOp) -> i32;
+    fn SHUpdateRecycleBinIcon();
     fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
 }
 
@@ -180,6 +182,7 @@ extern "system" {
     fn RegGetValueW(key: isize, subkey: *const u16, name: *const u16, flags: u32, kind: *mut u32, data: *mut c_void, len: *mut u32) -> i32;
     fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
     fn GetTokenInformation(token: isize, class: u32, info: *mut c_void, len: u32, returned: *mut u32) -> i32;
+    fn ConvertSidToStringSidW(sid: *mut c_void, text: *mut *mut u16) -> i32;
 }
 
 #[link(name = "user32", kind = "raw-dylib")]
@@ -407,6 +410,88 @@ pub fn delete_file(path: &std::path::Path, recycle: bool) -> Result<(), String> 
     match unsafe { SHFileOperationW(&mut op) } {
         0 if op.any_aborted == 0 => Ok(()),
         code => Err(format!("could not move {} to the Recycle Bin (code {code})", path.display())),
+    }
+}
+
+/// An item in the user's Recycle Bin: its two files there and where it came from.
+#[derive(Debug, Clone)]
+pub struct Recycled {
+    /// `$I<id>`: where the item came from.
+    pub info: std::path::PathBuf,
+    /// `$R<id>`: the file, or folder, itself.
+    pub data: std::path::PathBuf,
+    /// Its path before it was deleted.
+    pub original: String,
+}
+
+/// The items in this user's Recycle Bin on the drive of `on` (the
+/// `$Recycle.Bin\<user SID>` folder of its root), read from their `$I` files. A
+/// drive without a Recycle Bin, or a network path, gives none.
+pub fn recycled(on: &std::path::Path) -> Result<Vec<Recycled>, String> {
+    use std::path::{Component, Prefix};
+    let letter = match on.components().next() {
+        Some(Component::Prefix(drive)) => match drive.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter as char,
+            _ => return Ok(vec![]),
+        },
+        _ => return Ok(vec![]),
+    };
+    let bin = std::path::PathBuf::from(format!(r"{letter}:\$Recycle.Bin")).join(user_sid().ok_or("the user's SID could not be read")?);
+    let entries = match std::fs::read_dir(&bin) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(format!("{}: {e}", bin.display())),
+    };
+    Ok(entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let data = laurel_app_core::recycle_bin::data_name(&name)?;
+            let original = laurel_app_core::recycle_bin::original_path(&std::fs::read(entry.path()).ok()?)?;
+            Some(Recycled { info: entry.path(), data: bin.join(data), original })
+        })
+        .collect())
+}
+
+/// Takes an item out of the Recycle Bin for good, its file (or folder) first, then
+/// the `$I` file that lists it.
+pub fn remove_recycled(item: &Recycled) -> Result<(), String> {
+    let data = match std::fs::symlink_metadata(&item.data) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&item.data),
+        Ok(_) => std::fs::remove_file(&item.data),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    };
+    data.and_then(|()| std::fs::remove_file(&item.info)).map_err(|e| format!("{}: {e}", item.original))?;
+    unsafe { SHUpdateRecycleBinIcon() };
+    Ok(())
+}
+
+/// The current user's SID as text ("S-1-5-21-…"), which names their folder in
+/// each drive's Recycle Bin.
+fn user_sid() -> Option<String> {
+    unsafe {
+        let mut token = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut len = 0u32;
+        GetTokenInformation(token, TOKEN_USER, std::ptr::null_mut(), 0, &mut len);
+        // TOKEN_USER starts with a pointer to the SID, which follows in the buffer.
+        let mut buffer = vec![0usize; (len as usize).div_ceil(std::mem::size_of::<usize>())];
+        let ok = len != 0 && GetTokenInformation(token, TOKEN_USER, buffer.as_mut_ptr().cast(), len, &mut len) != 0;
+        CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let mut text: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(buffer[0] as *mut c_void, &mut text) == 0 || text.is_null() {
+            return None;
+        }
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        Some(sid)
     }
 }
 
@@ -910,6 +995,7 @@ struct ShellExecuteInfo {
 }
 
 const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_USER: u32 = 1;
 const TOKEN_ELEVATION: u32 = 20;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const SW_SHOWNORMAL: i32 = 1;

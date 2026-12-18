@@ -16,4 +16,5 @@ doctest = false
 laurel-app-core = { path = "../core" }
 
 [dev-dependencies]
+semver = "1"
 serde_json = "1"

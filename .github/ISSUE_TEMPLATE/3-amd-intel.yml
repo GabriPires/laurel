@@ -1,0 +1,59 @@
+name: "AMD or Intel graphics card / Placa de vídeo AMD ou Intel"
+description: "Tell us how Laurel worked on it, even if all went well. / Conte como o Laurel funcionou nela, mesmo que tudo tenha dado certo."
+title: "AMD/Intel: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        So far, Laurel was only tested on NVIDIA cards. Your report shows whether it works on yours. Write in English or Portuguese.
+
+        **Everything in an issue is public.** No logs are needed here. If something went wrong and you want to send them, use the [problem form](https://github.com/GabriPires/laurel/issues/new?template=1-problem.yml), which tells what they show.
+
+        Até agora, o Laurel só foi testado em placas NVIDIA. O seu relato mostra se ele funciona na sua. Escreva em português ou em inglês.
+
+        **Tudo numa issue é público.** Aqui não precisa de logs. Se algo deu errado e você quer enviá-los, use o [formulário de problema](https://github.com/GabriPires/laurel/issues/new?template=1-problem.yml), que diz o que eles mostram.
+  - type: input
+    id: graphics-card
+    attributes:
+      label: "Graphics card / Placa de vídeo"
+      description: "Task Manager shows it in the Performance tab. If there are two, write both. / O Gerenciador de Tarefas mostra na aba Desempenho. Se houver duas, escreva as duas."
+      placeholder: "AMD Radeon RX 7600"
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: "How did it go? / Como foi?"
+      options:
+        - "It recorded well / Gravou bem"
+        - "It recorded, with problems / Gravou, com problemas"
+        - "It did not record / Não gravou"
+    validations:
+      required: true
+  - type: input
+    id: recording-now
+    attributes:
+      label: "What does Recording now show? / O que aparece em Gravando agora?"
+      description: "It is in Settings > Recording. Look with the game open, and include the warning beside it, if there is one. / Fica em Configurações > Gravação. Veja com o jogo aberto e inclua o aviso ao lado, se houver um."
+      placeholder: "AMD HW H.264 (AVC) · 1920x1080 · 60 fps · last 30 s"
+  - type: textarea
+    id: details
+    attributes:
+      label: "What did you notice? / O que você notou?"
+      description: "The games you tried, and what went wrong, if anything did. / Os jogos que você testou e o que deu errado, se algo deu."
+  - type: input
+    id: windows
+    attributes:
+      label: "Windows version / Versão do Windows"
+      description: "Press Windows+R, type winver and press Enter. / Aperte Windows+R, digite winver e aperte Enter."
+      placeholder: "Windows 11, 25H2"
+    validations:
+      required: true
+  - type: input
+    id: laurel
+    attributes:
+      label: "Laurel version / Versão do Laurel"
+      description: "In Settings > About. If Laurel does not open, see Windows' list of installed apps. / Em Configurações > Sobre. Se o Laurel não abre, veja a lista de aplicativos instalados do Windows."
+      placeholder: "1.0.0"
+    validations:
+      required: true

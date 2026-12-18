@@ -1,0 +1,20 @@
+name: "Idea / Ideia"
+description: "Something you would like Laurel to do. / Algo que você gostaria que o Laurel fizesse."
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Write in English or Portuguese. **Do you want to write the code yourself?** See [how to contribute](https://github.com/GabriPires/laurel/blob/main/CONTRIBUTING.md#before-you-write-code) first.
+
+        Escreva em português ou em inglês. **Quer escrever o código?** Veja antes [como contribuir](https://github.com/GabriPires/laurel/blob/main/CONTRIBUTING.md#antes-de-escrever-código).
+  - type: textarea
+    id: idea
+    attributes:
+      label: "What would you like Laurel to do? / O que você gostaria que o Laurel fizesse?"
+    validations:
+      required: true
+  - type: textarea
+    id: when
+    attributes:
+      label: "When would it help you? / Quando isso ajudaria você?"

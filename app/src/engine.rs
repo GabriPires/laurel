@@ -162,12 +162,12 @@ impl Engine {
 
     /// Sends a request and waits for its response.
     pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Reply {
-        self.send(method, params, timeout).map_err(|e| error_text(method, e))
+        self.send(method, params, timeout).map_err(|e| e.text(method))
     }
 
     /// `request`, telling a request the engine did not answer in its time from
     /// one that failed.
-    fn send(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, RequestError> {
+    pub fn send(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, RequestError> {
         let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = channel();
         self.0.pending.lock().unwrap().insert(id, tx);
@@ -512,13 +512,5 @@ impl Engine {
 impl EngineRequests for Engine {
     fn request(&self, method: &str, timeout: Duration) -> Result<Value, RequestError> {
         self.send(method, Value::Null, timeout)
-    }
-}
-
-/// What the log and the windows say about a request that gave no result.
-pub fn error_text(method: &str, error: RequestError) -> String {
-    match error {
-        RequestError::Expired => format!("the engine did not answer {method} in time"),
-        RequestError::Failed(e) => e,
     }
 }

@@ -350,9 +350,9 @@ fn request_clip_now(app: &AppHandle, source: ClipSource, achievement: Option<Val
         ClipOutcome::Saved(saved) => Ok(saved),
         ClipOutcome::Failed(RequestError::Expired) => {
             log!("the clip request expired, but the engine answered a ping: a slow save, not a stuck engine");
-            Err(engine::error_text("saveClip", RequestError::Expired))
+            Err(RequestError::Expired.text("saveClip"))
         }
-        ClipOutcome::Failed(e) => Err(engine::error_text("saveClip", e)),
+        ClipOutcome::Failed(e) => Err(e.text("saveClip")),
         ClipOutcome::EngineStuck => {
             let restart = engine.restart_stuck();
             let what = restart.err().map_or_else(|| "restarting it".to_string(), |why| format!("not restarted: {why}"));
@@ -658,8 +658,15 @@ fn set_settings(app: AppHandle, settings: Value) -> Result<Value, String> {
     let fewer_days = new.deleted_days < current.deleted_days;
     let mix_changed = new.audio_mix != current.audio_mix;
     let mic_changed = (new.mic_enabled, &new.mic_device, &new.mic_noise) != (current.mic_enabled, &current.mic_device, &current.mic_noise);
+    let channels_changed = new.test_versions != current.test_versions;
     let screen = detect::screen_of(&new);
-    store.set(new.clone()).map_err(|e| e.to_string())?;
+    let saved = store.set(new.clone());
+    if channels_changed {
+        // Spec app.updates: what was found on the channels of before is not offered. A
+        // file that could not be written does not undo the choice until Laurel closes.
+        updates::discard(&app, new.check_updates);
+    }
+    saved.map_err(|e| e.to_string())?;
     log!("settings: {}", new.to_json());
     app.state::<Arc<Detector>>().set_screen(screen);
     if fewer_days {
@@ -1223,9 +1230,6 @@ fn share_action(action: String, path: String) -> Result<(), String> {
     }
 }
 
-/// Where Laurel's source code is published, with each release's GPL sources.
-const SOURCE_URL: &str = "https://github.com/GabriPires/laurel";
-
 /// The license texts the About page shows (the GPL's appropriate legal notices):
 /// Laurel's license and the third-party notices built into the app, then the notices
 /// that tools/obs-runtime.py and tools/ffmpeg-build.py stage in the runtime's licenses
@@ -1246,9 +1250,10 @@ fn licenses() -> Value {
     Value::Array(docs)
 }
 
+/// Where Laurel's source code is published, with each release's GPL sources.
 #[tauri::command]
 fn open_source_page() -> Result<(), String> {
-    share::open_url(SOURCE_URL)
+    share::open_url(laurel_app_core::updates::REPOSITORY)
 }
 
 /// Whether this build can update itself, and its version.
@@ -1258,13 +1263,34 @@ fn update_info(app: AppHandle) -> Value {
 }
 
 #[tauri::command]
-async fn update_check(app: AppHandle) -> Result<Value, String> {
+async fn update_check(app: AppHandle) -> Result<Option<Value>, String> {
     updates::check(&app).await
 }
 
 #[tauri::command]
 async fn update_install(app: AppHandle) -> Result<(), String> {
     updates::install(&app).await
+}
+
+/// What's new: the page of the version a check found, in the default browser.
+#[tauri::command]
+fn open_version_page(version: String) -> Result<(), String> {
+    let page = laurel_app_core::updates::version_page(&version).ok_or_else(|| format!("{version:?} is not a version"))?;
+    share::open_url(&page).map_err(|e| {
+        log!("updates: the page {page} did not open: {e}");
+        t!("Could not open your browser. What's new is at {page}", page = page)
+    })
+}
+
+/// The privacy page, in the default browser: every request to the internet, what stays
+/// on the PC and what the logs show.
+#[tauri::command]
+fn open_privacy_page() -> Result<(), String> {
+    let page = laurel_app_core::updates::privacy_page(i18n::current());
+    share::open_url(&page).map_err(|e| {
+        log!("about: the page {page} did not open: {e}");
+        t!("Could not open your browser. The privacy page is at {page}", page = page)
+    })
 }
 
 /// Opens the logs folder, for bug reports.
@@ -1576,11 +1602,103 @@ fn selftest(app: AppHandle) {
             Err(e) => log!("selftest: settings not put back: {e}"),
         }
     }
+    // After a pass, what the self-test made goes; after a failure it stays to be
+    // looked at, until a self-test passes.
+    let outcome = match outcome {
+        Ok(()) => clean_selftest_files(&app),
+        Err(e) => {
+            log!("[selftest] its clips stay in {} until a self-test passes", selftest_capture_dir().display());
+            Err(e)
+        }
+    };
     match outcome {
         Ok(()) => log!("selftest: PASS"),
         Err(e) => log!("selftest: FAIL {e}"),
     }
     quit(&app);
+}
+
+/// The self-test's capture folder, in place of the player's (see setup).
+fn selftest_capture_dir() -> PathBuf {
+    std::env::temp_dir().join("laurel-selftest-capture")
+}
+
+/// The self-test's library index and thumbnails, apart from the player's: scanning
+/// its capture folder would otherwise drop the player's items (see setup).
+fn selftest_library_dir() -> PathBuf {
+    std::env::temp_dir().join("laurel-selftest-library")
+}
+
+/// What the self-test sent to the Recycle Bin: the items that came from its folders
+/// in %TEMP%, all named "laurel-selftest-" (laurel-selftest-storage was an earlier
+/// self-test's).
+fn selftest_recycled() -> Result<Vec<win::Recycled>, String> {
+    let temp = std::env::temp_dir();
+    // %TEMP% may be written with short 8.3 names; the long form is checked too.
+    let prefixes: Vec<String> = [Some(temp.clone()), std::fs::canonicalize(&temp).ok()]
+        .into_iter()
+        .flatten()
+        .map(|dir| format!(r"{}\laurel-selftest-", dir.to_string_lossy().trim_start_matches(r"\\?\").trim_end_matches('\\')).to_lowercase())
+        .collect();
+    let ours = |item: &win::Recycled| prefixes.iter().any(|p| item.original.to_lowercase().starts_with(p));
+    Ok(win::recycled(&temp)?.into_iter().filter(ours).collect())
+}
+
+/// Files and bytes in a folder, its subfolders included.
+fn folder_size(dir: &Path) -> (u64, u64) {
+    let mut total = (0, 0);
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        match entry.metadata() {
+            Ok(m) if m.is_dir() => {
+                let (files, bytes) = folder_size(&entry.path());
+                total = (total.0 + files, total.1 + bytes);
+            }
+            Ok(m) => total = (total.0 + 1, total.1 + m.len()),
+            Err(_) => {}
+        }
+    }
+    total
+}
+
+/// Last step of a self-test that passed: what the self-test made goes for good, from
+/// this run and from any earlier one that failed. Its capture folder (clips,
+/// screenshots, Recently deleted) and its library's thumbnails are deleted, the
+/// library's entries go with a scan, and the files it sent to the Recycle Bin are
+/// taken out of it. Only the self-test's own folders are touched.
+fn clean_selftest_files(app: &AppHandle) -> Result<(), String> {
+    let library = app.state::<Arc<Library>>();
+    let capture = selftest_capture_dir();
+    let thumbs = library.thumbs_dir().to_path_buf();
+    if !thumbs.starts_with(selftest_library_dir()) || app.state::<Arc<Storage>>().folder() != capture {
+        return Err(format!("cleanup: the folders are not the self-test's ({}, {})", app.state::<Arc<Storage>>().folder().display(), thumbs.display()));
+    }
+    let (mut files, mut bytes) = (0, 0);
+    for dir in [&capture, &thumbs] {
+        let (f, b) = folder_size(dir);
+        (files, bytes) = (files + f, bytes + b);
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("cleanup: {}: {e}", dir.display())),
+            _ => {}
+        }
+    }
+    let (_, entries) = library.scan()?;
+    let recycled = selftest_recycled()?;
+    for item in &recycled {
+        bytes += std::fs::metadata(&item.data).map_or(0, |m| m.len());
+        win::remove_recycled(item).map_err(|e| format!("cleanup: {e}"))?;
+    }
+    let left = library.list(None, None)?.len() + library.list_deleted()?.len();
+    let left_recycled = selftest_recycled()?.len();
+    log!(
+        "[selftest] cleanup: {files} files deleted from its folders, {entries} library entries dropped, {} items taken out of the Recycle Bin, {:.1} MB in all; left: {left} library items, {left_recycled} in the Recycle Bin, capture folder {}",
+        recycled.len(),
+        bytes as f64 / 1e6,
+        capture.exists()
+    );
+    if left > 0 || left_recycled > 0 || capture.exists() || thumbs.exists() {
+        return Err("cleanup: the self-test's files were not all removed".into());
+    }
+    Ok(())
 }
 
 /// Size of engine.log now, to read what is written after.
@@ -2278,8 +2396,9 @@ fn check_hotkeys(app: &AppHandle) -> Result<(), String> {
 
 /// Self-test of recording on/off (spec record.toggle) and of the cursor option
 /// (capture.cursor): a recording on/off hotkey (F16, typed) turns recording off,
-/// which stops the replay buffer and drops the capture, and on again; the engine
-/// hides and shows the cursor without restarting the capture.
+/// which stops the replay buffer and drops the capture, and on again; off and on
+/// without waiting for that stop, it goes on recording; the engine hides and shows
+/// the cursor without restarting the capture.
 fn check_toggle_and_cursor(app: &AppHandle, engine: &Engine) -> Result<(), String> {
     const VK_F16: u16 = 0x7F;
     let detector = app.state::<Arc<Detector>>().inner().clone();
@@ -2314,6 +2433,25 @@ fn check_toggle_and_cursor(app: &AppHandle, engine: &Engine) -> Result<(), Strin
         log!("[selftest] F16 turned recording on: target {}; tray {:?}; taskbar light {}, small icon {} px", status()?["target"], tray_on, win::taskbar_light(), win::small_icon_size());
         if tray_on.0 == "off" {
             return Err(format!("the tray still shows recording off: {tray_on:?}"));
+        }
+
+        // Issue #31: turned off and on again while the replay buffer still stops, it
+        // goes on recording, which the status alone does not prove: a clip is saved.
+        std::thread::sleep(Duration::from_secs(2));
+        set_recording_enabled(app, false, false);
+        let stopping = status()?["recording"] == true;
+        let asked = Instant::now();
+        set_recording_enabled(app, true, false);
+        let took = asked.elapsed();
+        std::thread::sleep(Duration::from_secs(2));
+        let again = status()?;
+        let clip = engine.request("saveClip", Value::Null, CLIP_TIMEOUT)?;
+        log!("[selftest] recording off and on again: the replay buffer still stopping {stopping}; back on in {} ms, recording {} with {}; clip {}", took.as_millis(), again["recording"], again["encoder"], clip["path"]);
+        if !stopping {
+            return Err("the replay buffer had already stopped when recording was turned on again, so that was not checked".into());
+        }
+        if again["recording"] != true {
+            return Err("recording turned on again before the replay buffer stopped did not go on".into());
         }
 
         let before = status()?["totalFrames"].as_u64().unwrap_or_default();
@@ -2425,8 +2563,12 @@ fn check_library(app: &AppHandle, saved: &Value) -> Result<(), String> {
     let trashed = library.delete(&trim_path)?["path"].as_str().unwrap_or_default().to_string();
     library.purge(&trashed, true)?;
     let listed = library.list(Some("clip"), None)?.iter().chain(library.list_deleted()?.iter()).any(|i| i["path"] == trim_path.as_str() || i["path"] == trashed.as_str());
-    log!("[selftest] trim deleted to {trashed}, then to the Recycle Bin: still on disk {}, still listed {listed}, thumbnail left {}", exists(&trim_path) || exists(&trashed), !thumb.is_empty() && exists(&thumb));
-    if !trashed.contains(r"\.deleted\") || exists(&trim_path) || exists(&trashed) || listed || (!thumb.is_empty() && exists(&thumb)) {
+    // In the Recycle Bin, under the name it had in Recently deleted; the self-test's
+    // last step takes it out.
+    let name = fileish_name(&trashed).to_lowercase();
+    let in_bin = selftest_recycled()?.iter().any(|i| fileish_name(&i.original).to_lowercase() == name);
+    log!("[selftest] trim deleted to {trashed}, then to the Recycle Bin: still on disk {}, still listed {listed}, thumbnail left {}, in the Recycle Bin {in_bin}", exists(&trim_path) || exists(&trashed), !thumb.is_empty() && exists(&thumb));
+    if !trashed.contains(r"\.deleted\") || exists(&trim_path) || exists(&trashed) || listed || (!thumb.is_empty() && exists(&thumb)) || !in_bin {
         return Err("the trim did not leave through Recently deleted for the Recycle Bin".into());
     }
     Ok(())
@@ -2706,7 +2848,7 @@ fn check_autoclip(app: &AppHandle) -> Result<(), String> {
     achievements.set_delay(Duration::from_secs(1));
     achievements.seed_percents(480, [("LAUREL_SELFTEST_1".to_string(), 2.0), ("LAUREL_SELFTEST_2".to_string(), 7.5)].into_iter().collect());
     let library = app.state::<Arc<Library>>();
-    // Only a clip of this run counts: the self-test's library keeps earlier ones.
+    // Only a clip of this run counts: the library keeps those of a self-test that failed.
     let earlier: Vec<Value> = library.list(Some("clip"), None)?.into_iter().filter(|i| i["achievement"]["id"] == "LAUREL_SELFTEST_1").map(|i| i["path"].clone()).collect();
     let started = Instant::now();
     achievements.on_unlock(480, "Laurel self-test", &json!({ "id": "LAUREL_SELFTEST_1", "name": "Self-test trophy", "description": "Checks the auto-clip" }));
@@ -2929,11 +3071,13 @@ fn main() {
             share_action,
             licenses,
             open_source_page,
+            open_privacy_page,
             open_logs,
             logs_export,
             update_info,
             update_check,
             update_install,
+            open_version_page,
             start_view,
             save_clip_now,
             screenshot_now,
@@ -2984,7 +3128,7 @@ fn main() {
             log!("capture mode: {mode:?}");
             let detector = Detector::new(app.handle().clone(), store.clone(), mode);
             app.manage(detector.clone());
-            let selftest_folder = selftest_mode.then(|| std::env::temp_dir().join("laurel-selftest-capture"));
+            let selftest_folder = selftest_mode.then(selftest_capture_dir);
             let storage = Arc::new(Storage::new(store.clone(), selftest_folder));
             if let Err(e) = storage::check_writable(&storage.folder()) {
                 log!("capture folder not writable: {e}");
@@ -3000,7 +3144,7 @@ fn main() {
             log!("ffmpeg: {}", ffmpeg.as_ref().map_or("not found".into(), |p| p.display().to_string()));
             // The self-test keeps its own library index: scanning its temporary folder
             // would otherwise drop the player's items, with their games and Keep marks.
-            let library_dir = if selftest_mode { std::env::temp_dir().join("laurel-selftest-library") } else { work_dir.clone() };
+            let library_dir = if selftest_mode { selftest_library_dir() } else { work_dir.clone() };
             std::fs::create_dir_all(&library_dir)?;
             let library = Arc::new(library::open(&library_dir, storage.clips_dir(), storage.screenshots_dir(), ffmpeg)?);
             for dir in library.dirs() {
@@ -3065,8 +3209,9 @@ fn main() {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || selftest(handle));
             } else {
-                // The self-test makes no network request.
-                updates::check_after_start(app.handle());
+                // The self-test makes no network request, and leaves the updater's
+                // folders alone.
+                updates::after_start(app.handle());
             }
             Ok(())
         })

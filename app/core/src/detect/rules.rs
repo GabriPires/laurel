@@ -43,6 +43,13 @@ const RETRY_FIRST: Duration = Duration::from_secs(30);
 const RETRY_FOR: Duration = Duration::from_secs(10);
 const RETRY_MAX: Duration = Duration::from_secs(300);
 
+/// A replay buffer told to stop ends a moment later, once OBS has the frames up to
+/// then, and meanwhile the engine's status says it records. After a stop that
+/// expired, an engine that says it still records is believed only this long after it
+/// first said so (issue #29); taken for a running one, the buffer would end with no
+/// request to start it again.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
 /// Scans in focus another game needs before it takes the capture from the current
 /// one, which is or is not hooked.
 fn focus_scans_needed(current_hooked: bool) -> u32 {
@@ -219,6 +226,22 @@ pub enum RetryStep {
     Check { game: Active, tries: u32, until: Instant },
 }
 
+/// What the engine has: its capture target and whether it records.
+#[derive(Clone, Debug, PartialEq)]
+struct Applied {
+    target: String,
+    recording: bool,
+    /// The game whose window the target names, if it names one.
+    game: Option<TargetGame>,
+}
+
+/// The game, and its process, whose window a capture target names.
+#[derive(Clone, Debug, PartialEq)]
+struct TargetGame {
+    key: String,
+    pid: u32,
+}
+
 /// What [`Detection::apply`] asks of the engine: the target and recording state
 /// wanted, and those the engine has.
 #[derive(Clone, Debug, PartialEq)]
@@ -227,8 +250,8 @@ pub struct Apply {
     pub recording: bool,
     pub have_target: String,
     pub have_recording: bool,
-    /// The process of the game the target names.
-    pid: Option<u32>,
+    /// The game whose window the target names, if it names one.
+    game: Option<TargetGame>,
 }
 
 impl Apply {
@@ -239,6 +262,26 @@ impl Apply {
     pub fn changes_recording(&self) -> bool {
         self.recording != self.have_recording
     }
+
+    /// The requests to send, in order.
+    pub fn changes(&self) -> Vec<Change> {
+        [(Change::Target, self.changes_target()), (Change::Recording, self.changes_recording())].into_iter().filter(|(_, needed)| *needed).map(|(change, _)| change).collect()
+    }
+}
+
+/// A request of an [`Apply`]: the capture target or the recording state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Target,
+    Recording,
+}
+
+/// A request the engine did not answer in its time (issue #29).
+struct Unanswered {
+    apply: Apply,
+    change: Change,
+    /// When the engine first said it still records, after a stop that expired.
+    still_records: Option<Instant>,
 }
 
 /// The detection's state and its rules.
@@ -251,16 +294,22 @@ pub struct Detection {
     missing: u32,
     focus: Option<(String, u32)>,
     disk_paused: bool,
-    /// What the engine was last told: (capture target, recording).
-    applied: Option<(String, bool)>,
-    /// The process of the game window the applied target names (see answer_moved).
-    applied_pid: Option<u32>,
+    /// What the engine was last known to have; None is what it started with.
+    applied: Option<Applied>,
+    /// The request that expired: the engine carries it out later, so what it has is
+    /// not known until it tells its status, and nothing that counts on `applied`
+    /// acts until then.
+    unanswered: Option<Unanswered>,
+    /// Whether the player was told of the screen recording the engine has, which is
+    /// told once, when it starts.
+    screen_told: bool,
     /// Another process of the current game whose window took over, and the scans
     /// it has been the current one (see scan).
     moved: Option<(u32, u32)>,
     /// A process the capture did not follow because the game was already hooked.
     kept: Option<u32>,
-    /// When the engine started capturing the applied target (see hook_check).
+    /// When the engine started capturing the applied target (see hook_check); None
+    /// once it took a target until it also took the recording state.
     capture_started: Option<Instant>,
     /// The game whose hook was already checked (see hook_check).
     hook_checked: Option<String>,
@@ -283,7 +332,9 @@ impl Detection {
     /// In `mode`, with recording on or off and the screen option as the settings
     /// have them, and an engine started with [`Detection::engine_args`].
     pub fn new(mode: Mode, enabled: bool, screen: Option<Screen>, config: Config) -> Detection {
-        Detection { config, mode, enabled, current: None, missing: 0, focus: None, disk_paused: false, applied: None, applied_pid: None, moved: None, kept: None, capture_started: None, hook_checked: None, needs_admin: None, parked: None, fallback: None, retry: None, screen }
+        let mut detection = Detection { config, mode, enabled, current: None, missing: 0, focus: None, disk_paused: false, applied: None, unanswered: None, screen_told: false, moved: None, kept: None, capture_started: None, hook_checked: None, needs_admin: None, parked: None, fallback: None, retry: None, screen };
+        detection.engine_started();
+        detection
     }
 
     pub fn mode(&self) -> &Mode {
@@ -400,9 +451,16 @@ impl Detection {
         self.disk_paused = paused;
     }
 
+    /// The engine has what `engine_args` gave it.
+    fn engine_started(&mut self) {
+        self.applied = None;
+        self.unanswered = None;
+        self.screen_told = capture_kind(&self.initial().0) == "screen";
+    }
+
     /// The engine (re)started with the options of `engine_args`.
     pub fn engine_ready(&mut self, now: Instant) {
-        self.applied = None;
+        self.engine_started();
         // A26: the new engine hooks the game anew, so its hook is checked again
         // (a game hooked before a restart could stay without image); the
         // administrator notice is not shown a second time (see answer_hook_check).
@@ -492,17 +550,8 @@ impl Detection {
         // and the target the engine has names the old one. A blip of focus does
         // not count: the new window must stay the game's for FOCUS_SCANS scans.
         let mut moved = None;
-        let follow = match (&self.current, &self.applied) {
-            (Some(c), Some((target, _)))
-                if started.is_none()
-                    && ended.is_none()
-                    && (target.starts_with("game:") || target.starts_with("window:"))
-                    && self.applied_pid.is_some_and(|pid| pid != c.pid)
-                    && self.kept != Some(c.pid)
-                    && self.wanted().0 != *target =>
-            {
-                Some(c.clone())
-            }
+        let follow = match (&self.current, self.capturing()) {
+            (Some(c), Some((target, pid))) if started.is_none() && ended.is_none() && pid != c.pid && self.kept != Some(c.pid) && self.wanted().0 != target => Some(c.clone()),
             _ => None,
         };
         match follow {
@@ -563,6 +612,10 @@ impl Detection {
             commands.push(Command::Log(format!("capture: {} moved to {} (pid {}); its capture starts again", game.id.name, game.exe(), game.pid)));
             commands.extend([Command::Apply, Command::GameState]);
         }
+        // Every scan asks the engine what it has until it answers.
+        if self.engine_unknown() && !commands.contains(&Command::Apply) {
+            commands.push(Command::Apply);
+        }
         commands
     }
 
@@ -600,7 +653,7 @@ impl Detection {
     /// found: on a slow PC, starting Laurel and the engine used up the time before
     /// the hook was even tried (A8 of the stability tests).
     pub fn hook_check(&self, now: Instant) -> Option<HookCheck> {
-        let hooking = self.applied.as_ref().is_some_and(|(target, _)| target.starts_with("game:"));
+        let hooking = self.capturing().is_some_and(|(target, _)| target.starts_with("game:"));
         match (&self.current, self.capture_started) {
             (Some(g), Some(started)) if hooking && self.hook_checked.as_deref() != Some(g.id.key.as_str()) && now.saturating_duration_since(started) >= HOOK_GRACE => {
                 Some(HookCheck { game: g.clone(), capturing: now.saturating_duration_since(started) })
@@ -673,7 +726,7 @@ impl Detection {
     /// window capture goes, with the border Windows 10 draws around a captured
     /// window.
     pub fn hook_retry(&self, now: Instant) -> Option<RetryStep> {
-        let windowed = self.applied.as_ref().is_some_and(|(target, _)| target.starts_with("window:"));
+        let windowed = self.capturing().is_some_and(|(target, _)| target.starts_with("window:"));
         match (&self.current, self.retry) {
             (Some(g), Some(retry)) if windowed && self.fallback.as_deref() == Some(g.id.key.as_str()) => match retry.until {
                 None if now < retry.next => None,
@@ -725,31 +778,109 @@ impl Detection {
         self.current.as_ref().map(|g| &g.id.key) == Some(&game.id.key) && self.fallback.as_deref() == Some(game.id.key.as_str())
     }
 
-    /// What the engine needs to be told to reach the wanted target and recording
-    /// state, if anything: the engine has what it was last told or, after it
-    /// started, what it started with.
-    pub fn apply(&self) -> Option<Apply> {
-        let (target, recording) = self.wanted();
-        if self.applied.as_ref() == Some(&(target.clone(), recording)) {
-            return None;
-        }
-        let (have_target, have_recording) = self.applied.clone().unwrap_or_else(|| self.initial());
-        Some(Apply { target, recording, have_target, have_recording, pid: self.current.as_ref().map(|g| g.pid) })
+    /// The target by which the engine is known to capture the current game, and the
+    /// process it names: None while the engine has another game's capture, or none.
+    fn capturing(&self) -> Option<(&str, u32)> {
+        let applied = self.applied.as_ref().filter(|_| !self.engine_unknown())?;
+        let game = applied.game.as_ref().filter(|game| self.current.as_ref().is_some_and(|c| c.id.key == game.key))?;
+        Some((&applied.target, game.pid))
     }
 
-    /// The engine took what `apply` asked, at `now`: a new capture target starts
+    /// The current game, when `target` names its window.
+    fn named_by(&self, target: &str) -> Option<TargetGame> {
+        let game = self.current.as_ref().filter(|_| matches!(capture_kind(target), "game" | "window"))?;
+        Some(TargetGame { key: game.id.key.clone(), pid: game.pid })
+    }
+
+    /// What the engine needs to be told to reach the wanted target and recording
+    /// state, if anything: the engine has what it was last known to have or, after
+    /// it started, what it started with. Nothing while what it has is not known
+    /// ([`Detection::engine_unknown`]).
+    pub fn apply(&self) -> Option<Apply> {
+        let (target, recording) = self.wanted();
+        if self.engine_unknown() || self.applied.as_ref().is_some_and(|have| have.target == target && have.recording == recording) {
+            return None;
+        }
+        let (have_target, have_recording) = self.applied.as_ref().map_or_else(|| self.initial(), |have| (have.target.clone(), have.recording));
+        let game = self.named_by(&target);
+        Some(Apply { target, recording, have_target, have_recording, game })
+    }
+
+    /// The engine took the target `apply` asked for, and not yet the rest: it has
+    /// that target even if it then refuses to record.
+    pub fn took_target(&mut self, apply: &Apply) {
+        self.engine_has(Applied { target: apply.target.clone(), recording: apply.have_recording, game: apply.game.clone() });
+        self.capture_started = None;
+    }
+
+    /// The engine took all that `apply` asked, at `now`: a new capture target starts
     /// the hook deadlines.
     pub fn applied(&mut self, apply: &Apply, now: Instant) -> Vec<Command> {
-        if apply.changes_target() {
+        if apply.changes_target() || self.capture_started.is_none() {
             self.capture_started = Some(now);
         }
-        self.applied = Some((apply.target.clone(), apply.recording));
-        self.applied_pid = apply.pid;
+        self.engine_has(Applied { target: apply.target.clone(), recording: apply.recording, game: apply.game.clone() });
         let mut commands = vec![Command::Log(format!("capture: target {}, recording {}", apply.target, apply.recording))];
-        if apply.target.starts_with("monitor") && !apply.have_target.starts_with("monitor") && apply.recording {
+        if capture_kind(&apply.target) == "screen" && !std::mem::replace(&mut self.screen_told, true) && apply.recording {
             commands.push(Command::AnnounceScreen);
         }
         commands
+    }
+
+    /// What the engine is known to have from here on.
+    fn engine_has(&mut self, applied: Applied) {
+        if capture_kind(&applied.target) != "screen" {
+            self.screen_told = false;
+        }
+        self.applied = Some(applied);
+    }
+
+    /// The request of `apply` for `change` got no answer in its time (issue #29).
+    /// The engine answers one request at a time and still carries this one out when
+    /// it reaches it, so what it has is not known from here on.
+    pub fn expired(&mut self, apply: &Apply, change: Change) {
+        self.unanswered = Some(Unanswered { apply: apply.clone(), change, still_records: None });
+    }
+
+    /// Whether what the engine has is not known: its status is asked, and given to
+    /// [`Detection::answer_status`], before anything else is sent.
+    pub fn engine_unknown(&self) -> bool {
+        self.unanswered.is_some()
+    }
+
+    /// The engine's status, at `now`: the engine answers in order, so it counts the
+    /// request that expired. Gives back what the engine has and what it should have,
+    /// for the difference to be sent and [`Detection::applied`] to be told, even
+    /// when there is none; None while a replay buffer told to stop may still be
+    /// stopping (STOP_GRACE), which leaves it unknown. The hook deadlines of a target
+    /// not known before count from here (A8), and so do those of a game opened again
+    /// meanwhile.
+    pub fn answer_status(&mut self, target: &str, recording: bool, now: Instant) -> Option<Apply> {
+        let Some(mut unanswered) = self.unanswered.take() else {
+            return self.apply(); // a new engine started meanwhile
+        };
+        if recording && unanswered.change == Change::Recording && !unanswered.apply.recording {
+            let since = *unanswered.still_records.get_or_insert(now);
+            if now.saturating_duration_since(since) < STOP_GRACE {
+                self.unanswered = Some(unanswered);
+                return None;
+            }
+        }
+        let asked = unanswered.apply;
+        // The target it has is the one it was asked for or the one it had before.
+        let before = self.applied.take().filter(|had| had.target == target);
+        if before.as_ref().is_none_or(|had| had.game != self.named_by(target)) {
+            self.capture_started = Some(now);
+        }
+        let game = if asked.target == target { asked.game } else { before.and_then(|had| had.game) };
+        self.engine_has(Applied { target: target.into(), recording, game: game.clone() });
+        let (wanted, wants_recording) = self.wanted();
+        // The same game captured the same way is kept: its title may have changed
+        // meanwhile, and a second capture would drop the hook it may have by now. A
+        // window that moved to another process of the game goes through A23.
+        let same = self.capturing().is_some_and(|_| capture_kind(target) == capture_kind(&wanted));
+        let (wanted, game) = if same { (target.into(), game) } else { (wanted.clone(), self.named_by(&wanted)) };
+        Some(Apply { target: wanted, recording: wants_recording, have_target: target.into(), have_recording: recording, game })
     }
 }
 

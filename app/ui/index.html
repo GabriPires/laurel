@@ -70,6 +70,7 @@
           <p id="update-text">Laurel closes, installs it and opens again in a moment.</p>
         </div>
         <button id="update-now" class="btn btn-primary">Install and restart</button>
+        <button id="update-banner-whats-new" class="btn btn-secondary">What's new</button>
         <button id="update-later" class="btn btn-secondary">Later</button>
       </section>
 
@@ -748,6 +749,10 @@
                 <button id="about-source" class="btn btn-secondary">Open on GitHub</button>
               </div>
               <div class="row-item">
+                <div class="row-text"><span class="row-name">Privacy</span><span id="about-privacy-text" class="row-desc" role="status">What goes to the internet, to whom and what you can turn off, what stays on your PC, and what the logs show.</span></div>
+                <button id="about-privacy" class="btn btn-secondary">Open privacy page</button>
+              </div>
+              <div class="row-item">
                 <div class="row-text"><span class="row-name">Recording engine</span><span class="row-desc">libobs from OBS Studio, GPL 2.0 or later.</span></div>
                 <span id="about-libobs" class="row-value mono-value"></span>
               </div>
@@ -761,13 +766,20 @@
             <h2 class="group-label">Updates</h2>
             <div class="rows">
               <div class="row-item">
-                <div class="row-text"><label for="opt-updates" class="row-name">Check for updates</label><span class="row-desc">A little after it starts, Laurel asks GitHub whether a new version exists. That is the only thing it looks up on the internet; nothing about you or your clips is sent.</span></div>
+                <div class="row-text"><label for="opt-updates" class="row-name">Check for updates</label><span class="row-desc">A little after it starts, Laurel asks GitHub whether a new version exists. Nothing about you or your clips is sent.</span></div>
                 <input type="checkbox" id="opt-updates" class="switch" role="switch">
               </div>
               <div class="row-item">
+                <div class="row-text"><label for="opt-test-versions" class="row-name">Get test versions</label><span class="row-desc">Test versions come out before everyone gets them and may have errors. Turning this off does not go back to an earlier version: you keep the one you have until a stable version passes it.</span></div>
+                <input type="checkbox" id="opt-test-versions" class="switch" role="switch">
+              </div>
+              <div class="row-item wrap">
                 <div class="row-text"><span class="row-name">New version</span><span id="update-status" class="row-desc" role="status">Not checked yet.</span></div>
-                <button id="update-check" class="btn btn-secondary">Check now</button>
-                <button id="update-install" class="btn btn-primary" hidden>Install and restart</button>
+                <div class="row">
+                  <button id="update-check" class="btn btn-secondary">Check now</button>
+                  <button id="update-whats-new" class="btn btn-secondary" hidden>What's new</button>
+                  <button id="update-install" class="btn btn-primary" hidden>Install and restart</button>
+                </div>
               </div>
             </div>
             <h2 class="group-label">Licenses</h2>

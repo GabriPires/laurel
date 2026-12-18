@@ -209,9 +209,10 @@ fn module_path(name: &str) -> Option<PathBuf> {
 }
 
 /// win-capture refreshes its game compatibility list from obsproject.com through
-/// libcurl when it loads. Laurel makes no network requests (local-first, no telemetry),
-/// so libcurl in this process gets a proxy with an unsupported scheme: the request
-/// fails before any connection, and win-capture keeps the list shipped in the runtime.
+/// libcurl when it loads. The engine makes no network requests (Laurel's are the app's
+/// and are listed in PRIVACY.md), so libcurl in this process gets a proxy with an
+/// unsupported scheme: the request fails before any connection, and win-capture keeps
+/// the list shipped in the runtime.
 /// Windows variable names ignore case, so this also covers HTTPS_PROXY and NO_PROXY.
 fn block_libcurl_requests() {
     std::env::remove_var("no_proxy");

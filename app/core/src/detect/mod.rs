@@ -30,8 +30,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::clip::RequestError;
 use crate::games::{Catalog, UserGames, Verdict};
-use rules::{Command, Detection, HookCheck, RetryStep, Scan};
+use rules::{Apply, Change, Command, Detection, HookCheck, RetryStep, Scan};
 
 pub use rules::{Active, AppWindow, Config, Mode, Screen, SCAN_EVERY};
 
@@ -64,9 +65,9 @@ pub trait EngineLink {
     fn ready(&self) -> bool;
     /// The replay buffer's length the ready engine reported, in seconds.
     fn buffer_secs(&self) -> u64;
-    /// Sends a request and waits up to `timeout` for its answer; the error is the
-    /// text the log shows.
-    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String>;
+    /// Sends a request and waits up to `timeout` for its answer. The engine answers
+    /// one request at a time, in order, and still carries out one that expired.
+    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, RequestError>;
 }
 
 /// A notice over the screen.
@@ -247,9 +248,7 @@ impl<P: Platform, E: EngineLink, R: Reporter> Detector<P, E, R> {
                     self.run(next);
                 }
                 Command::EndHookRetry => {
-                    if let Err(e) = self.engine.request("probeHook", json!({ "enabled": false }), REQUEST_TIMEOUT) {
-                        self.reporter.log(&format!("capture: probeHook failed: {e}"));
-                    }
+                    self.probe_hook(false);
                 }
             }
         }
@@ -278,8 +277,7 @@ impl<P: Platform, E: EngineLink, R: Reporter> Detector<P, E, R> {
         let Some(step): Option<RetryStep> = self.detection().hook_retry(now) else { return };
         let commands = match step {
             RetryStep::Start { game, tries } => {
-                if let Err(e) = self.engine.request("probeHook", json!({ "enabled": true }), REQUEST_TIMEOUT) {
-                    self.reporter.log(&format!("capture: probeHook failed: {e}"));
+                if !self.probe_hook(true) {
                     return;
                 }
                 self.detection().hook_retry_started(&game, tries, now)
@@ -292,26 +290,61 @@ impl<P: Platform, E: EngineLink, R: Reporter> Detector<P, E, R> {
         self.run(commands);
     }
 
-    /// Brings the engine to the wanted capture target and recording state.
+    /// Starts or ends a try of the hook over the window capture; whether the engine
+    /// did it.
+    fn probe_hook(&self, enabled: bool) -> bool {
+        let method = "probeHook";
+        let Err(e) = self.engine.request(method, json!({ "enabled": enabled }), REQUEST_TIMEOUT) else { return true };
+        self.reporter.log(&format!("capture: {method} failed: {}", e.text(method)));
+        false
+    }
+
+    /// Brings the engine to the wanted capture target and recording state. After a
+    /// request that expired, the engine is first asked what it has (issue #29);
+    /// without an answer nothing is sent, and the next scan asks again.
     fn apply(&self) {
         let _serial = self.apply_lock.lock().unwrap();
-        let Some(apply) = self.detection().apply() else { return };
         if !self.engine.ready() {
             return; // engine_ready applies it
         }
-        if apply.changes_target() {
-            if let Err(e) = self.engine.request("setCapture", json!({ "target": apply.target }), REQUEST_TIMEOUT) {
-                self.reporter.log(&format!("capture: setCapture {} failed: {e}", apply.target));
+        let unknown = self.detection().engine_unknown();
+        let apply = if unknown {
+            let Some((target, recording)) = self.engine_status() else { return };
+            self.detection().answer_status(&target, recording, self.platform.now())
+        } else {
+            self.detection().apply()
+        };
+        let Some(apply) = apply else { return };
+        for change in apply.changes() {
+            if !self.send_change(&apply, change) {
                 return;
             }
-        }
-        if apply.changes_recording() {
-            if let Err(e) = self.engine.request("setRecording", json!({ "enabled": apply.recording }), REQUEST_TIMEOUT) {
-                self.reporter.log(&format!("capture: setRecording {} failed: {e}", apply.recording));
-                return;
+            if change == Change::Target {
+                self.detection().took_target(&apply);
             }
         }
         let commands = self.detection().applied(&apply, self.platform.now());
         self.run(commands);
+    }
+
+    /// Sends the request of `apply` for `change`; whether the engine took it.
+    fn send_change(&self, apply: &Apply, change: Change) -> bool {
+        let (method, params, value) = match change {
+            Change::Target => ("setCapture", json!({ "target": apply.target }), apply.target.clone()),
+            Change::Recording => ("setRecording", json!({ "enabled": apply.recording }), apply.recording.to_string()),
+        };
+        let Err(e) = self.engine.request(method, params, REQUEST_TIMEOUT) else { return true };
+        if e == RequestError::Expired {
+            self.detection().expired(apply, change);
+        }
+        self.reporter.log(&format!("capture: {method} {value} failed: {}", e.text(method)));
+        false
+    }
+
+    /// The capture target and recording state the engine says it has; None when it
+    /// does not answer.
+    fn engine_status(&self) -> Option<(String, bool)> {
+        let status = self.engine.request("status", Value::Null, REQUEST_TIMEOUT).ok()?;
+        Some((status["target"].as_str()?.into(), status["recording"].as_bool()?))
     }
 }

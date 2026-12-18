@@ -22,6 +22,8 @@ flate2 = "1"
 crc32fast = "1"
 # Custom tags' names compared without accents (library/tags.rs).
 unicode-normalization = "0.1"
+# The versions of the updates, compared as the updater does (updates.rs).
+semver = "1"
 
 [dev-dependencies]
 proptest = "1"

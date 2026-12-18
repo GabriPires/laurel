@@ -9,6 +9,7 @@
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use laurel_app_core::clip::RequestError;
 use laurel_app_core::detect::{self as core, Config, EngineLink, Notice, Reporter};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
@@ -39,8 +40,8 @@ impl EngineLink for EngineRpc {
         self.0.state::<Engine>().state()["info"]["bufferSecs"].as_u64().unwrap_or_default()
     }
 
-    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
-        self.0.state::<Engine>().request(method, params, timeout)
+    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, RequestError> {
+        self.0.state::<Engine>().send(method, params, timeout)
     }
 }
 

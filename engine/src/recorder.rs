@@ -559,6 +559,9 @@ pub struct RecorderConfig {
 pub struct Recorder {
     // Field order matters for drop: output first, then encoders, then sources.
     output: Option<Output>,
+    /// Whether the output was told to stop and not started since: OBS keeps it
+    /// active for a moment longer (see set_recording).
+    stopping: bool,
     video: Option<Encoder>,
     _encoders: Vec<Encoder>,
     game_audio: Option<Source>,
@@ -639,6 +642,7 @@ impl Recorder {
         if !cfg.record {
             return Ok(Recorder {
                 output: None,
+                stopping: false,
                 video: None,
                 _encoders: vec![],
                 game_audio: None,
@@ -729,6 +733,7 @@ impl Recorder {
 
         let mut rec = Recorder {
             output: Some(output),
+            stopping: false,
             video: None,
             _encoders: encoders,
             game_audio,
@@ -809,8 +814,11 @@ impl Recorder {
 
     /// Starts the replay buffer. A video encoder that cannot start (no such GPU, a
     /// codec the GPU lacks, frames on another GPU) gives way to the next choice
-    /// (spec quality.encoding); the reasons are kept for the app.
+    /// (spec quality.encoding); the reasons are kept for the app. obs_output_start
+    /// itself waits for a stop under way to end (obs_output_actual_start in OBS's
+    /// obs-output.c).
     fn start_output(&mut self) -> Result<(), String> {
+        self.stopping = false;
         loop {
             let _ = take_nvenc_texture_failure();
             let error = match self.output()?.start() {
@@ -870,12 +878,18 @@ impl Recorder {
         *self.game.game.lock().unwrap() = None;
     }
 
-    /// Starts or stops the replay buffer; the capture keeps running.
+    /// Starts or stops the replay buffer; the capture keeps running. A stop returns
+    /// at once, and OBS ends the output a moment later (0.3 to 0.9 s, by the
+    /// encoder), still active until then. A start meanwhile waits for that end and
+    /// records again (issue #31), so the last request counts. The wait has no limit
+    /// of its own: if the stop never ends (A25), health.rs ends the engine.
     pub fn set_recording(&mut self, enabled: bool) -> Result<(), String> {
-        let result = match (enabled, self.output()?.active()) {
+        self.output()?; // with --no-output, a stop fails too
+        let result = match (enabled, self.stays_active()) {
             (true, false) => self.start_output(),
             (false, true) => {
                 self.output()?.stop();
+                self.stopping = true;
                 Ok(())
             }
             _ => Ok(()),
@@ -887,11 +901,12 @@ impl Recorder {
     }
 
     /// Tells the microphone's thread whether the recorder records a game or the
-    /// screen: the microphone is open only then (A20 of the stability tests).
+    /// screen: the microphone is open only then (A20 of the stability tests), and
+    /// closes as soon as the replay buffer is told to stop (issue #31).
     /// Also keeps the frame watch's description of what is recorded (A37): every
     /// change of the capture or of the encoder ends here.
     fn follow_recording(&mut self) {
-        let now = self.active() && !matches!(self.target, Capture::None);
+        let now = self.stays_active() && !matches!(self.target, Capture::None);
         if now != self.mic_recording {
             self.mic_recording = now;
             self.send_mic(AudioEvent::Recording(now));
@@ -934,7 +949,8 @@ impl Recorder {
 
     /// The microphone's state: `{ "state": "off" | "idle" | "starting" | "ok" |
     /// "failed" | "denied" | "missing", "code": <Windows error>, "enabled", "device" }`
-    /// (A16, A20; "idle": closed while nothing is recorded).
+    /// (A16, A20; "idle": closed while nothing is recorded, or the recording was told
+    /// to stop).
     pub fn microphone(&self) -> Value {
         self.mic_state.lock().unwrap().clone()
     }
@@ -1182,8 +1198,15 @@ impl Recorder {
         self.output.as_ref().map_or(0, Output::frames_dropped)
     }
 
+    /// Whether the replay buffer runs, as OBS says it: one told to stop still does
+    /// for a moment.
     pub fn active(&self) -> bool {
         self.output.as_ref().is_some_and(Output::active)
+    }
+
+    /// Whether the replay buffer runs and was not told to stop.
+    fn stays_active(&self) -> bool {
+        self.active() && !self.stopping
     }
 
     /// The replay buffer, for the health watch (A25), if there is one.

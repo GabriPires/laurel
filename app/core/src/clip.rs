@@ -147,6 +147,16 @@ pub enum RequestError {
     Failed(String),
 }
 
+impl RequestError {
+    /// What the log and the windows say about the request of `method`.
+    pub fn text(self, method: &str) -> String {
+        match self {
+            RequestError::Expired => format!("the engine did not answer {method} in time"),
+            RequestError::Failed(error) => error,
+        }
+    }
+}
+
 /// The engine as a clip request sees it.
 pub trait EngineRequests {
     fn request(&self, method: &str, timeout: Duration) -> Result<Value, RequestError>;

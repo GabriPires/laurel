@@ -228,6 +228,7 @@ function fill(s) {
   showNoise(s.micNoise);
   showMicDevice();
   $('opt-updates').checked = s.checkUpdates;
+  $('opt-test-versions').checked = s.testVersions;
   $('opt-language').querySelector('option[value="system"]').textContent = t('Windows language ({language})', { language: LANGUAGE_NAMES[s.systemLanguage] ?? s.systemLanguage });
   $('opt-language').value = s.language;
   showMix(s.audioMix);
@@ -300,6 +301,7 @@ async function saveSettings() {
     micDevice: $('opt-mic-device').value || 'default',
     micNoise: $('opt-mic-noise').value,
     checkUpdates: $('opt-updates').checked,
+    testVersions: $('opt-test-versions').checked,
     language: $('opt-language').value,
   };
   try {
@@ -322,7 +324,7 @@ async function saveSettings() {
 }
 
 for (const id of ['opt-autoclip', 'opt-autoclip-sound', 'opt-steam', 'opt-steam-ultra', 'opt-steam-rare', 'opt-steam-any', 'opt-overlay', 'opt-sounds', 'opt-volume', 'opt-naming', 'opt-limit', 'opt-limit-gb', 'opt-recycle', 'opt-min-free', 'opt-deleted-days', 'opt-cursor', 'opt-screen', 'opt-screen-monitor', 'opt-screen-switch',
-  'opt-video-encoder', 'opt-video-codec', 'opt-video-preset', 'opt-video-rate', 'opt-video-bitrate', 'opt-video-height', 'opt-video-fps', 'opt-clip-secs', 'opt-audio-mix', 'opt-mic', 'opt-mic-device', 'opt-mic-noise', 'opt-updates', 'opt-language']) {
+  'opt-video-encoder', 'opt-video-codec', 'opt-video-preset', 'opt-video-rate', 'opt-video-bitrate', 'opt-video-height', 'opt-video-fps', 'opt-clip-secs', 'opt-audio-mix', 'opt-mic', 'opt-mic-device', 'opt-mic-noise', 'opt-updates', 'opt-test-versions', 'opt-language']) {
   $(id).addEventListener('change', saveSettings);
 }
 $('opt-volume').oninput = () => { $('opt-volume-value').textContent = $('opt-volume').value; };
@@ -434,6 +436,7 @@ function showLicense() {
 
 $('license-doc').onchange = showLicense;
 $('about-source').onclick = () => invoke('open_source_page');
+$('about-privacy').onclick = () => invoke('open_privacy_page').catch((e) => { $('about-privacy-text').textContent = String(e); });
 $('open-logs').onclick = () => invoke('open_logs').catch((e) => { $('settings-status').textContent = `${e}`; });
 $('save-logs').onclick = async () => {
   try {
@@ -452,6 +455,25 @@ function showUpdate(text, found = updateFound) {
   updateFound = found;
   $('update-status').textContent = text;
   $('update-install').hidden = !found;
+  $('update-whats-new').hidden = !found;
+}
+
+// What's new: the version's page on GitHub, with its notes (issue #35). Laurel makes the
+// address from the version alone.
+async function openVersionPage(version) {
+  try {
+    await invoke('open_version_page', { version });
+  } catch (e) {
+    showUpdate(String(e));
+    $('update-text').textContent = String(e);
+  }
+}
+
+// The banner names the version its Install and restart installs: the last one found. A
+// check that fails leaves both as they were.
+function nameInBanner(found) {
+  $('update-title').textContent = t('Laurel {version} is ready', found);
+  $('update-banner-whats-new').onclick = () => openVersionPage(found.version);
 }
 
 async function checkUpdate() {
@@ -459,16 +481,25 @@ async function checkUpdate() {
   showUpdate(t('Checking…'), null);
   try {
     const r = await invoke('update_check');
+    // The test versions were turned on or off meanwhile: 'update-discarded' says what
+    // the page shows now.
+    if (!r) return;
     showUpdate(r.available ? t('Laurel {version} is available (you have {current}).', r) : t('Laurel {current} is up to date.', r), r.available ? r : null);
+    if (r.available) nameInBanner(r);
+    else $('update-banner').hidden = true;
   } catch (e) {
     showUpdate(t('Could not check: {error}', { error: e }), null);
   }
   $('update-check').disabled = false;
 }
 
+// While an update downloads, neither another install nor another choice of channels.
+function lockInstall(locked) {
+  for (const id of ['update-install', 'update-now', 'opt-test-versions']) $(id).disabled = locked;
+}
+
 async function installUpdate() {
-  $('update-install').disabled = true;
-  $('update-now').disabled = true;
+  lockInstall(true);
   showUpdate(t('Downloading Laurel {version}…', { version: updateFound?.version ?? '' }));
   try {
     await invoke('update_install');
@@ -476,18 +507,25 @@ async function installUpdate() {
     showUpdate(t('Could not install: {error}', { error: e }), null);
     $('update-text').textContent = t('Could not install: {error}', { error: e });
   }
-  $('update-install').disabled = false;
-  $('update-now').disabled = false;
+  lockInstall(false);
 }
 
 $('update-check').onclick = checkUpdate;
 $('update-install').onclick = installUpdate;
 $('update-now').onclick = installUpdate;
+$('update-whats-new').onclick = () => openVersionPage(updateFound.version);
 $('update-later').onclick = () => { $('update-banner').hidden = true; };
 listen('update-available', (e) => {
   showUpdate(t('Laurel {version} is available (you have {current}).', e.payload), e.payload);
-  $('update-title').textContent = t('Laurel {version} is ready', e.payload);
+  nameInBanner(e.payload);
   $('update-banner').hidden = false;
+});
+// The test versions were turned on or off: the version found before is not offered.
+listen('update-discarded', (e) => {
+  $('update-banner').hidden = true;
+  $('update-check').disabled = false;
+  showUpdate(t('Not checked yet.'), null);
+  if (e.payload.checkAgain) checkUpdate();
 });
 listen('update-progress', (e) => {
   const { received, total } = e.payload;

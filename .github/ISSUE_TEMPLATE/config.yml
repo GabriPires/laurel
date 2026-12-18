@@ -1,0 +1,9 @@
+# The page "New issue" of the public repository. Every report goes through a form,
+# because the forms that may get a log say that everything in an issue is public.
+# The number in a form's file name sets its place on the page. The two READMEs,
+# CONTRIBUTING.md, SECURITY.md and docs/guia-de-uso.md link to the forms by file name.
+blank_issues_enabled: false
+contact_links:
+  - name: "Common problems / Problemas comuns"
+    url: https://github.com/GabriPires/laurel/blob/main/docs/guia-de-uso.md#problemas-comuns
+    about: "The usage guide may already have the answer (in Portuguese). / O guia de uso talvez já tenha a resposta."
