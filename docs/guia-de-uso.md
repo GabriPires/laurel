@@ -28,8 +28,8 @@ Este guia vai da instalação ao dia a dia. O que mudou em cada versão fica na 
 
 ## Instalar
 
-1. Abra a [página de versões](https://github.com/GabriPires/laurel/releases). Escolha a versão com a marca **Latest**, a estável mais nova. As que têm a marca **Pre-release** são de teste: enquanto nenhuma tiver a marca **Latest**, escolha a de teste mais nova.
-2. Na parte **Assets** dessa versão, baixe o arquivo que termina em `_x64-setup.exe`.
+1. Abra a página da [versão mais recente](https://github.com/GabriPires/laurel/releases/latest), que é sempre a estável mais nova. Na [página de versões](https://github.com/GabriPires/laurel/releases), as que têm a marca **Pre-release** são de teste: veja [Atualizações e versões de teste](#atualizações-e-versões-de-teste).
+2. Na página da versão mais recente, na parte **Assets**, baixe o arquivo que termina em `_x64-setup.exe`.
 3. Abra o arquivo. Se aparecer o aviso **O Windows protegeu o computador**, clique em **Mais informações** e depois em **Executar assim mesmo**. O aviso aparece porque o instalador não é assinado.
 4. Siga o instalador. Ele instala o Laurel só para o seu usuário, sem pedir administrador. A exceção é quando falta no PC o Microsoft Visual C++ Runtime, de que o Laurel precisa para gravar: aí o Windows pede permissão para instalá-lo. Se faltar o WebView2, que o Windows 11 já traz, o instalador o baixa da Microsoft.
 5. No fim, abra o Laurel pelo próprio instalador ou, mais tarde, pelo menu Iniciar.

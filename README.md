@@ -23,7 +23,7 @@ Laurel keeps the last seconds of the game you are playing. When something good h
 
 ## Download
 
-**Laurel 1.0, the first stable version, is on its way.** Until then, the versions on the **[releases page](https://github.com/GabriPires/laurel/releases)** are test versions, marked **Pre-release**. They work, but you may find bugs.
+**[Download the latest version of Laurel](https://github.com/GabriPires/laurel/releases/latest)**. The link always opens the newest stable version. On the [releases page](https://github.com/GabriPires/laurel/releases), the versions marked **Pre-release** are test versions: they come out first and may have bugs.
 
 **Before you download:**
 
@@ -34,7 +34,7 @@ Laurel keeps the last seconds of the game you are playing. When something good h
 
 **To install:**
 
-1. On the [releases page](https://github.com/GabriPires/laurel/releases), open the newest version.
+1. Open the page of the [latest version](https://github.com/GabriPires/laurel/releases/latest).
 2. Under **Assets**, download the file that ends in `_x64-setup.exe`.
 3. Open it. If **Windows protected your PC** shows up, click **More info** and then **Run anyway**.
 4. Follow the installer's steps. Laurel is installed only for your user. Windows asks for administrator permission only if your PC does not have the Microsoft Visual C++ Runtime, which Laurel needs to record.
