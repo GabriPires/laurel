@@ -504,8 +504,11 @@ async function installUpdate() {
   try {
     await invoke('update_install');
   } catch (e) {
-    showUpdate(t('Could not install: {error}', { error: e }), null);
-    $('update-text').textContent = t('Could not install: {error}', { error: e });
+    // The version is still offered, to try again without another check, unless a check
+    // or the test versions changed that meanwhile: the app says what is offered now.
+    const text = e.blocked ? t('Windows blocked the installer. Try again in a few minutes.') : t('Could not install: {error}', e);
+    showUpdate(text, e.offer);
+    $('update-text').textContent = text;
   }
   lockInstall(false);
 }

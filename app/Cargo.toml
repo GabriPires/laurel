@@ -1,6 +1,6 @@
 [package]
 name = "laurel-app"
-version = "1.0.0"
+version = "1.0.1"
 description = "Laurel desktop app (PoC-U1): tray, windows, hotkeys and supervision of laurel-engine."
 edition.workspace = true
 license.workspace = true

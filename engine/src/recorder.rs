@@ -1153,7 +1153,9 @@ impl Recorder {
     /// Saves the replay buffer to a file and returns its path (spec record.replay-buffer).
     pub fn save_clip(&self, timeout: Duration) -> Result<PathBuf, String> {
         let output = self.output()?;
-        if !output.active() {
+        // Told to stop, the replay buffer is still active for a moment, and it ends
+        // without answering a save asked for then (issue #32).
+        if !self.stays_active() {
             return Err("not recording: no game is being captured".into());
         }
         while self.saved_rx.try_recv().is_ok() {}

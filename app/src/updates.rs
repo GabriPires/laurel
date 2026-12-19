@@ -11,7 +11,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use laurel_app_core::updates::{self, choose, clean_updater_folders, manifests, Channel, Version};
+use laurel_app_core::updates::{self, blocked_by_windows, choose, clean_updater_folders, manifests, Channel, Step, Version};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, Url};
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -57,6 +57,11 @@ async fn ask(app: &AppHandle, manifest: &str) -> tauri_plugin_updater::Result<Op
     })
 }
 
+/// An update, as the windows get it when it is offered.
+fn offer(app: &AppHandle, (channel, update): &(Channel, Update)) -> Value {
+    json!({ "available": true, "version": update.version, "channel": channel.to_string(), "notes": update.body, "current": app.package_info().version.to_string() })
+}
+
 /// Asks the update channels the user follows; the answer says whether a newer version
 /// exists. None when the user turned the test versions on or off meanwhile: the answer
 /// was about the channels of before, and is dropped.
@@ -81,12 +86,12 @@ pub async fn check(app: &AppHandle) -> Result<Option<Value>, String> {
     }
     let pending = app.state::<Pending>();
     let mut pending = pending.lock().unwrap();
-    let Some(offer) = pending.finish(began, choose(current, answers)) else {
+    let Some(outcome) = pending.finish(began, choose(current, answers)) else {
         log!("updates: the test versions were turned on or off during a check; its answer is dropped");
         return Ok(None);
     };
-    let result = match offer.map_err(|e| e.to_string())? {
-        Some((channel, update)) => json!({ "available": true, "version": update.version, "channel": channel.to_string(), "notes": update.body, "current": current.to_string() }),
+    let result = match outcome.map_err(|e| e.to_string())? {
+        Some(found) => offer(app, found),
         None => json!({ "available": false, "current": current.to_string() }),
     };
     log!("updates: {result}");
@@ -105,20 +110,65 @@ pub fn discard(app: &AppHandle, check_again: bool) {
     let _ = app.emit("update-discarded", json!({ "checkAgain": check_again }));
 }
 
-/// Downloads the update found by the last check, checks its signature and runs its
-/// installer, which closes Laurel. Progress goes to the windows as "update-progress".
+/// Why an install failed.
+pub struct Failure {
+    error: String,
+    /// Windows did not let the installer open (A40 of the stability tests).
+    blocked: bool,
+}
+
+impl<T: ToString> From<T> for Failure {
+    fn from(error: T) -> Failure {
+        Failure { error: error.to_string(), blocked: false }
+    }
+}
+
+impl Failure {
+    /// The updater's error in `step`, which also goes to the log, with the system's code.
+    fn of_updater(step: Step, e: &tauri_plugin_updater::Error) -> Failure {
+        log!("updates: install failed: {e}");
+        let code = match e {
+            tauri_plugin_updater::Error::Io(e) => e.raw_os_error(),
+            _ => None,
+        };
+        Failure { error: e.to_string(), blocked: blocked_by_windows(step, code) }
+    }
+}
+
+/// Installs the update found by the last check, which closes Laurel. When that fails,
+/// the error says why ("error"), whether Windows blocked the installer ("blocked") and
+/// what is offered now ("offer"): the same version, to try again without another check,
+/// unless the channels changed or a check ended meanwhile.
+pub async fn install(app: &AppHandle) -> Result<(), Value> {
+    let (began, update) = {
+        let pending = app.state::<Pending>();
+        let mut pending = pending.lock().unwrap();
+        (pending.round(), pending.install())
+    };
+    let outcome = match update {
+        Some((_, update)) => {
+            let outcome = download_and_open(app, began, update).await;
+            app.state::<Pending>().lock().unwrap().install_failed();
+            outcome
+        }
+        None => Err("no update to install: check again".into()),
+    };
+    outcome.map_err(|failure| {
+        let pending = app.state::<Pending>();
+        let pending = pending.lock().unwrap();
+        json!({ "error": failure.error, "blocked": failure.blocked, "offer": pending.offered().map(|found| offer(app, found)) })
+    })
+}
+
+/// Downloads `update`, which a check of the round `began` found, checks its signature
+/// and runs its installer. Progress goes to the windows as "update-progress". It only
+/// comes back when something failed.
 ///
 /// Before the installer runs, the engine is asked to quit (A21 of the stability
 /// tests): the installer force-stops whatever still runs from Laurel's folder, which
 /// left no word in engine.log about how the engine ended. If the installer does not
 /// start, the engine runs again.
-pub async fn install(app: &AppHandle) -> Result<(), String> {
-    let (began, taken) = {
-        let pending = app.state::<Pending>();
-        let mut pending = pending.lock().unwrap();
-        (pending.round(), pending.take())
-    };
-    let (_, update) = taken.ok_or("no update to install: check again")?;
+async fn download_and_open(app: &AppHandle, began: u32, update: Update) -> Result<(), Failure> {
     log!("updates: installing {}", update.version);
     let emitter = app.clone();
     let mut received = 0u64;
@@ -128,10 +178,8 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
             let _ = emitter.emit("update-progress", json!({ "received": received, "total": total }));
         }
     };
-    let bytes = update.download(on_chunk, || log!("updates: downloaded, checking the signature")).await.map_err(|e| {
-        log!("updates: install failed: {e}");
-        e.to_string()
-    })?;
+    let downloaded = update.download(on_chunk, || log!("updates: downloaded, checking the signature")).await;
+    let bytes = downloaded.map_err(|e| Failure::of_updater(Step::Download, &e))?;
     // The page locks the option during an install, but not after it reloads (a new
     // language).
     if round(app) != began {
@@ -140,13 +188,13 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
     }
     let engine = app.state::<Engine>().inner().clone();
     let stopping = engine.clone();
-    tauri::async_runtime::spawn_blocking(move || stopping.shutdown()).await.map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || stopping.shutdown()).await?;
     log!("updates: engine stopped; running the installer");
     // On success the installer starts and this process exits here.
     update.install(&bytes).map_err(|e| {
-        log!("updates: install failed: {e}");
+        let failure = Failure::of_updater(Step::Open, &e);
         engine.resume();
-        e.to_string()
+        failure
     })
 }
 

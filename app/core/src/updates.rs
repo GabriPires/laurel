@@ -108,19 +108,23 @@ pub fn privacy_page(language: &str) -> String {
 /// or off at any moment: what was found on the channels of before is not offered, and a
 /// check still asking them does not count. The rounds tell the two apart: a new one
 /// begins at each change.
+///
+/// What was found stays through an install, so that one that fails can be tried again
+/// without another check (A40 of the stability tests); one that succeeds ends Laurel.
 #[derive(Debug)]
 pub struct Pending<T> {
     update: Option<T>,
+    installing: bool,
     round: u32,
 }
 
 impl<T> Default for Pending<T> {
     fn default() -> Pending<T> {
-        Pending { update: None, round: 0 }
+        Pending { update: None, installing: false, round: 0 }
     }
 }
 
-impl<T> Pending<T> {
+impl<T: Clone> Pending<T> {
     /// The current round. A check reads it before the setting, and whatever still has
     /// an older one is about the channels of before.
     pub fn round(&self) -> u32 {
@@ -140,9 +144,26 @@ impl<T> Pending<T> {
         }))
     }
 
-    /// The update to install, once.
-    pub fn take(&mut self) -> Option<T> {
-        self.update.take()
+    /// The update offered to the user now.
+    pub fn offered(&self) -> Option<&T> {
+        self.update.as_ref()
+    }
+
+    /// Begins an install: the update to install, or None when there is none or another
+    /// install is under way. Whoever gets one calls `install_failed` if it fails.
+    pub fn install(&mut self) -> Option<T> {
+        if self.installing {
+            return None;
+        }
+        let update = self.update.clone()?;
+        self.installing = true;
+        Some(update)
+    }
+
+    /// The install under way failed. Its update is still offered, unless the channels
+    /// changed or a check ended meanwhile: then it is what they left.
+    pub fn install_failed(&mut self) {
+        self.installing = false;
     }
 
     /// The user turned the test versions on or off, and the setting already says so.
@@ -150,6 +171,28 @@ impl<T> Pending<T> {
         self.update = None;
         self.round += 1;
     }
+}
+
+/// Where an install failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Downloading the installer and checking its signature.
+    Download,
+    /// Opening the installer.
+    Open,
+}
+
+/// Windows' ERROR_ACCESS_DENIED, which is also what ShellExecuteW answers
+/// (SE_ERR_ACCESSDENIED) for a program it may not open.
+const ACCESS_DENIED: i32 = 5;
+
+/// Whether an install failed because Windows did not let the installer open, by where
+/// it failed and the system's error code, if the error has one (A40). Smart App Control
+/// does that to an installer the cloud does not know yet, and a later try may work; an
+/// antivirus or another policy gives the same code. Never by the error's text, which is
+/// in the language of Windows.
+pub fn blocked_by_windows(step: Step, os_error: Option<i32>) -> bool {
+    step == Step::Open && os_error == Some(ACCESS_DENIED)
 }
 
 /// What a cleanup did.

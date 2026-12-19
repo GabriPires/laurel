@@ -659,5 +659,6 @@
   "Privacy": "Privacidade",
   "What goes to the internet, to whom and what you can turn off, what stays on your PC, and what the logs show.": "O que vai para a internet, para quem e o que dá para desligar, o que fica no seu PC e o que os logs mostram.",
   "Open privacy page": "Abrir página de privacidade",
-  "Test versions come out before everyone gets them and may have errors. Turning this off does not go back to an earlier version: you keep the one you have until a stable version passes it.": "Versões de teste saem antes de chegar a todos e podem ter erros. Desligar não volta a uma versão anterior: você fica com a que tem até uma versão estável passar dela."
+  "Test versions come out before everyone gets them and may have errors. Turning this off does not go back to an earlier version: you keep the one you have until a stable version passes it.": "Versões de teste saem antes de chegar a todos e podem ter erros. Desligar não volta a uma versão anterior: você fica com a que tem até uma versão estável passar dela.",
+  "Windows blocked the installer. Try again in a few minutes.": "O Windows bloqueou o instalador. Tente de novo em alguns minutos."
 }

@@ -1268,7 +1268,7 @@ async fn update_check(app: AppHandle) -> Result<Option<Value>, String> {
 }
 
 #[tauri::command]
-async fn update_install(app: AppHandle) -> Result<(), String> {
+async fn update_install(app: AppHandle) -> Result<(), Value> {
     updates::install(&app).await
 }
 
@@ -1318,8 +1318,11 @@ fn export_logs(app: &AppHandle, dir: &std::path::Path) -> Result<PathBuf, String
     let dest = storage::unique(dir, &format!("Laurel logs {date} {time}"), "zip");
     let windows = |name: &str| win::reg_string(win::HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", name).unwrap_or_default();
     let build = windows("CurrentBuild");
+    // The engine's section is what it said when it started, with the encoder's changes
+    // only: the sections after it have the microphone, the game and the settings as
+    // they are now (A31 of the stability tests).
     let info = format!(
-        "Laurel {}\nWindows: {} {} (build {})\nSaved: {date} {time}\nAdministrator: {}\n\nEngine:\n{}\n\nMicrophone:\n{}\n\nGame:\n{}\n\nSteam achievements:\n{}\n\nSettings:\n{}\n",
+        "Laurel {}\nWindows: {} {} (build {})\nSaved: {date} {time}\nAdministrator: {}\n\nEngine (at start, except the encoder):\n{}\n\nMicrophone:\n{}\n\nGame:\n{}\n\nSteam achievements:\n{}\n\nSettings:\n{}\n",
         app.package_info().version,
         laurel_app_core::log::windows_name(&windows("ProductName"), &build),
         windows("DisplayVersion"),
