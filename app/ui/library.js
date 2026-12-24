@@ -694,6 +694,17 @@ function askDeleteSelection() {
 
 const waitNote = () => tp(deletedDays(), 'Deleted items wait in Recently deleted for {n} day.', 'Deleted items wait in Recently deleted for {n} days.');
 
+// What an action could not do to some items goes to the list of activities, and on the
+// screen too when it did nothing: `n` is how many items it was done to.
+function tellFailure(error, n) {
+  activity(error, 'bad');
+  if (!n) toast(error);
+}
+
+// The restores on their way, by the item's path: one can wait for FFmpeg to let go of a
+// clip, and a second click, there or in the other view, waits for the first.
+const restoring = new Map();
+
 // Delete, restore and delete for good, for the grid and the viewer; true when
 // at least one item moved.
 async function deleteItems(paths) {
@@ -709,11 +720,7 @@ async function deleteItems(paths) {
   library.selected.clear();
   await loadLibrary();
   if ($('view-viewer').hidden) renderLibrary();
-  if (result.failed.length) {
-    const error = t('Could not delete: {error}', { error: result.failed.join('; ') });
-    activity(error, 'bad');
-    if (!n) toast(error);
-  }
+  if (result.failed.length) tellFailure(t('Could not delete: {error}', { error: result.failed.join('; ') }), n);
   if (n) {
     activity(tp(n, 'Moved {n} item to Recently deleted', 'Moved {n} items to Recently deleted'));
     toast(tp(n, '{n} item deleted', '{n} items deleted'), moved.length ? t('Undo') : null, moved.length ? () => restoreItems(moved) : null);
@@ -722,6 +729,18 @@ async function deleteItems(paths) {
 }
 
 async function restoreItems(paths) {
+  const asked = paths.filter((path) => !restoring.has(path));
+  if (!asked.length) return (await Promise.all(paths.map((path) => restoring.get(path)))).some(Boolean);
+  const request = askRestore(asked);
+  for (const path of asked) restoring.set(path, request);
+  try {
+    return await request;
+  } finally {
+    for (const path of asked) restoring.delete(path);
+  }
+}
+
+async function askRestore(paths) {
   let result;
   try {
     result = await invoke('library_restore', { paths });
@@ -733,7 +752,7 @@ async function restoreItems(paths) {
   library.selected.clear();
   await loadLibrary();
   if ($('view-viewer').hidden) renderLibrary();
-  if (result.failed.length) activity(t('Could not restore: {error}', { error: result.failed.join('; ') }), 'bad');
+  if (result.failed.length) tellFailure(t('Could not restore: {error}', { error: result.failed.join('; ') }), n);
   if (n) toast(tp(n, '{n} item restored', '{n} items restored'));
   return n > 0;
 }
@@ -751,7 +770,7 @@ async function purgeItems(paths) {
   library.selected.clear();
   await loadLibrary();
   if ($('view-viewer').hidden) renderLibrary();
-  if (result.failed.length) activity(t('Could not delete: {error}', { error: result.failed.join('; ') }), 'bad');
+  if (result.failed.length) tellFailure(t('Could not delete: {error}', { error: result.failed.join('; ') }), n);
   if (n) toast(tp(n, '{n} item deleted for good', '{n} items deleted for good'));
   return n > 0;
 }
@@ -1043,6 +1062,8 @@ function openViewer(item) {
 function releaseMedia() {
   endFlight();
   stretchEnd('viewer closed or another item opened');
+  // The frames of its timeline not made yet are left for the next time.
+  if (trim.video) invoke('library_leave', { opening: trim.opening });
   trim.video = null;
   dropStills();
   const media = $('viewer-media').firstElementChild;
@@ -1446,7 +1467,8 @@ function cancelDelete() {
 }
 
 // Runs an action that takes the open item out of its list (delete, restore,
-// delete for good), then shows the next item, or the library.
+// delete for good), then shows the next item, or the library; what the player went to
+// meanwhile stays, as the action can wait for FFmpeg to let go of the clip.
 async function leaveCurrent(action) {
   const item = library.current;
   const list = visible();
@@ -1454,7 +1476,10 @@ async function leaveCurrent(action) {
   const next = list[index + 1] ?? list[index - 1] ?? null;
   releaseMedia();
   await stillsLetGo();
-  if (!(await action(item))) {
+  const done = await action(item);
+  if (library.current?.path !== item.path) return;
+  // Not done, it opens again, unless it left by itself meanwhile (its days ran out).
+  if (!done && [...library.items, ...library.deleted].some((i) => i.path === item.path)) {
     openViewer(item);
     return;
   }
@@ -1486,9 +1511,11 @@ $('delete-yes').onclick = confirmDelete;
 // `view`, which session.js moves; a clip's is all of it. A session also opens with nothing
 // `chosen`, and plays whole unless the selection was asked for (`loop`); a clip always has
 // a selection, and repeats it. `runs` are the video's frames, as frameAt reads them.
+// `opening` is the number of what the viewer opened last: Laurel stops the timelines up to
+// the one it is told was left, so the numbers go on growing when the page loads again.
 
 const trim = {
-  video: null, total: 0, start: 0, end: 0, keyframes: [], runs: [], frame: 1 / 60, token: 0,
+  video: null, total: 0, start: 0, end: 0, keyframes: [], runs: [], frame: 1 / 60, opening: Date.now(),
   view: { start: 0, len: 0 }, chosen: true, loop: true, now: 0,
 };
 const inSession = () => library.current?.kind === 'session';
@@ -1572,7 +1599,7 @@ function moveEdge(edge, at) {
 }
 
 async function openTrim(item, video) {
-  const token = ++trim.token;
+  const opening = ++trim.opening;
   const session = item.kind === 'session';
   trim.video = video;
   applyVolume();
@@ -1600,8 +1627,8 @@ async function openTrim(item, video) {
   });
   requestAnimationFrame(() => followPlayhead(video));
   try {
-    const info = await invoke('library_trim_info', { path: item.path, pictures: !session });
-    if (token !== trim.token) return;
+    const info = await invoke('library_trim_info', { path: item.path, pictures: !session, opening });
+    if (opening !== trim.opening) return;
     trim.keyframes = info.keyframes;
     trim.runs = info.frameRuns;
     if (trim.runs[0]?.step) trim.frame = trim.runs[0].step;
@@ -1615,7 +1642,7 @@ async function openTrim(item, video) {
     }));
     showTrim();
   } catch (e) {
-    if (token === trim.token) $('viewer-status').textContent = t('Timeline unavailable: {error}', { error: e });
+    if (opening === trim.opening) $('viewer-status').textContent = t('Timeline unavailable: {error}', { error: e });
   }
 }
 

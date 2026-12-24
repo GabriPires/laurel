@@ -1899,7 +1899,7 @@ dependencies = [
 
 [[package]]
 name = "laurel-app"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "laurel-app-core",
  "laurel-app-win",
@@ -1934,7 +1934,7 @@ dependencies = [
 
 [[package]]
 name = "laurel-engine"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "laurel-engine-core",
  "png 0.17.16",
@@ -1951,7 +1951,7 @@ dependencies = [
 
 [[package]]
 name = "laurel-steam"
-version = "1.1.0-rc.1"
+version = "1.1.0-rc.2"
 dependencies = [
  "serde_json",
  "windows",

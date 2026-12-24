@@ -8,10 +8,12 @@
 //! folder, the log, the interface's language) through [`Desktop`].
 
 mod index;
+mod reading;
 pub mod tags;
 
 pub use index::{game_from_name, FileFacts, Index, PendingSession, Space};
 
+use reading::{Readings, Taken};
 use tags::{CustomTag, TagError, TagState};
 
 use std::collections::BTreeMap;
@@ -21,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::media::Media;
+use crate::media::{Media, FRAMES_AT_ONCE};
 use crate::{mp4, storage};
 
 /// What the library needs from Windows and from the app around it.
@@ -80,24 +82,8 @@ pub struct Library {
     thumbs_dir: PathBuf,
     media: Option<Box<dyn Media>>,
     desktop: Box<dyn Desktop>,
-    /// Clips ffmpeg is reading for a trim or its timeline (lowercase paths): they
-    /// cannot be moved to Recently deleted meanwhile (stability tests, finding A3).
-    reading: Mutex<Vec<String>>,
-}
-
-/// Marks a clip as being read until dropped (see Library::reading).
-struct Reading<'a> {
-    library: &'a Library,
-    key: String,
-}
-
-impl Drop for Reading<'_> {
-    fn drop(&mut self) {
-        let mut reading = self.library.reading.lock().unwrap();
-        if let Some(i) = reading.iter().position(|k| *k == self.key) {
-            reading.remove(i);
-        }
-    }
+    /// What ffmpeg is reading, which a delete or a restore refuses or waits for.
+    readings: Readings,
 }
 
 /// A readable game name: the name the app found for the game, else the hooked
@@ -144,7 +130,7 @@ impl Library {
         let index = Index::open(&work_dir.join("library.sqlite"))?;
         let thumbs_dir = work_dir.join("thumbnails");
         std::fs::create_dir_all(&thumbs_dir).map_err(|e| e.to_string())?;
-        Ok(Library { index: Mutex::new(index), dirs: Mutex::new(dirs), thumbs_dir, media, desktop, reading: Mutex::new(vec![]) })
+        Ok(Library { index: Mutex::new(index), dirs: Mutex::new(dirs), thumbs_dir, media, desktop, readings: Readings::default() })
     }
 
     fn index(&self) -> MutexGuard<'_, Index> {
@@ -279,17 +265,16 @@ impl Library {
     /// Deletes an item at the user's request (specs library.browse, library.trash):
     /// the file moves to Recently deleted, where `restore` brings it back and
     /// `expire` removes it for good after the days chosen; the thumbnail stays, the
-    /// timeline frames go. Returns the item at its new place, or null when its file
-    /// was already gone (the entry is then dropped).
+    /// timeline frames go, and the making of them stops. Returns the item at its new
+    /// place, or null when its file was already gone (the entry is then dropped). A clip
+    /// being trimmed stays.
     pub fn delete(&self, path: &str) -> Result<Value, String> {
         let path = native_path(path);
         self.get(&path)?.filter(|i| i["deletedMs"].is_null()).ok_or("item not found")?;
-        if self.is_reading(&path) {
-            return Err(self.desktop.text(Text::BeingTrimmed));
-        }
         let file = Path::new(&path);
+        let _taken = self.let_go(file)?;
         if !file.exists() {
-            self.purge(&path, false)?;
+            self.drop_item(file, self.get(&path)?.as_ref());
             return Ok(Value::Null);
         }
         let target = free_name(&self.ensure_trash()?, file)?;
@@ -300,39 +285,74 @@ impl Library {
     }
 
     /// Brings a deleted item back where it was, under a free name if that one was
-    /// taken since.
+    /// taken since. The making of its timeline stops, and the frames made stay: they are
+    /// those of the clip where it goes too, unless its name changes.
     pub fn restore(&self, path: &str) -> Result<Value, String> {
         let path = native_path(path);
-        let item = self.get(&path)?.ok_or("item not found")?;
-        let original = PathBuf::from(item["originalPath"].as_str().ok_or("the item is not in Recently deleted")?);
+        let file = Path::new(&path);
+        self.original_place(&path)?;
+        let _taken = self.let_go(file)?;
+        // Read again: the item can have left for good meanwhile.
+        let original = self.original_place(&path)?;
         let dir = original.parent().ok_or("bad file path")?;
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let target = if original.exists() { free_name(dir, &original)? } else { original };
-        std::fs::rename(&path, &target).map_err(|e| format!("{path}: {e}"))?;
+        storage::rename_when_free(file, &target, &|line| self.desktop.log(line)).map_err(|e| format!("{path}: {e}"))?;
         self.index().mark_restored(&path, &target.to_string_lossy())
+    }
+
+    /// Where an item in Recently deleted came from.
+    fn original_place(&self, path: &str) -> Result<PathBuf, String> {
+        let item = self.get(path)?.ok_or("item not found")?;
+        Ok(item["originalPath"].as_str().ok_or("the item is not in Recently deleted")?.into())
     }
 
     /// Removes an item for good, with its thumbnail and timeline frames: the file
     /// goes to the Windows Recycle Bin when `recycle`, else it is deleted. A session is
     /// always deleted: in the Recycle Bin, its hours would still take the disk (spec
-    /// storage.limits). An item being read for a trim stays.
+    /// storage.limits). An item being trimmed stays, and the making of a timeline stops.
     pub fn purge(&self, path: &str, recycle: bool) -> Result<(), String> {
+        self.purge_if(path, recycle, |_| true).map(|_| ())
+    }
+
+    /// The same for a size limit, and whether the item left. One of its candidates
+    /// ([`removable`](Self::removable)) stays when it was marked to keep since, as it can
+    /// be while this waits for ffmpeg, and one no longer there is not the limit's.
+    pub fn purge_over_limit(&self, path: &str, recycle: bool) -> Result<bool, String> {
+        self.purge_if(path, recycle, |item| item.is_some_and(|i| i["kept"] == false || !i["deletedMs"].is_null()))
+    }
+
+    /// Removes an item for good if it `may_go`, asked once ffmpeg let go of its file;
+    /// whether it did. One that left meanwhile, restored or already removed, is not
+    /// there to remove.
+    fn purge_if(&self, path: &str, recycle: bool, may_go: impl Fn(Option<&Value>) -> bool) -> Result<bool, String> {
         let path = native_path(path);
-        if self.is_reading(&path) {
-            return Err(self.desktop.text(Text::BeingTrimmed));
-        }
-        let item = self.get(&path)?;
-        let recycle = recycle && item.as_ref().is_none_or(|i| i["kind"] != "session");
         let file = Path::new(&path);
+        let was_there = self.get(&path)?.is_some();
+        let _taken = self.let_go(file)?;
+        let item = self.get(&path)?;
+        if !may_go(item.as_ref()) {
+            return Ok(false);
+        }
+        if was_there && item.is_none() {
+            return Err("item not found".into());
+        }
+        let recycle = recycle && item.as_ref().is_none_or(|i| i["kind"] != "session");
         if file.exists() {
             self.desktop.remove(file, recycle)?;
         }
-        self.forget(&path);
-        if let Some(thumb) = item.as_ref().and_then(|i| i["thumbnail"].as_str()) {
+        self.drop_item(file, item.as_ref());
+        Ok(true)
+    }
+
+    /// Drops what Laurel has of an item whose file is gone: its entry, its thumbnail and
+    /// its timeline frames.
+    fn drop_item(&self, file: &Path, item: Option<&Value>) {
+        self.forget(&file.to_string_lossy());
+        if let Some(thumb) = item.and_then(|i| i["thumbnail"].as_str()) {
             let _ = std::fs::remove_file(thumb);
         }
         self.remove_timeline(file);
-        Ok(())
     }
 
     /// Removes for good the items deleted `days` or more days ago; returns their paths.
@@ -579,7 +599,7 @@ impl Library {
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         let out = trim_path(&dir, &stem);
-        let _reading = self.reading(&source);
+        let _reading = self.readings.trim(&source);
         if exact {
             let bitrate = mp4::probe(&source).map(|info| info.video_bitrate).ok();
             ffmpeg.trim_exact(&source, &out, start, end, bitrate)?;
@@ -635,14 +655,13 @@ impl Library {
 impl Library {
     /// Whether ffmpeg is reading this clip for a trim or its timeline.
     pub fn is_reading(&self, path: &str) -> bool {
-        self.reading.lock().unwrap().contains(&native_path(path).to_lowercase())
+        self.readings.is_open(Path::new(path))
     }
 
-    /// Marks `source` as being read by ffmpeg until the result is dropped.
-    fn reading(&self, source: &Path) -> Reading<'_> {
-        let key = source.to_string_lossy().to_lowercase();
-        self.reading.lock().unwrap().push(key.clone());
-        Reading { library: self, key }
+    /// Takes a file about to be moved or removed from ffmpeg: its timeline stops, and a
+    /// trim refuses it ([`Readings::let_go`]).
+    fn let_go(&self, file: &Path) -> Result<Taken<'_>, String> {
+        self.readings.let_go(file).map_err(|_| self.desktop.text(Text::BeingTrimmed))
     }
 
     /// Frame and keyframe times of a clip (spec edit.trim), from the file itself.
@@ -651,26 +670,42 @@ impl Library {
     }
 
     /// `count` small frames spread over a clip for the trim timeline, cached in the
-    /// thumbnails folder by file name, size and modification time.
-    pub fn timeline(&self, path: &str, count: usize) -> Result<Vec<PathBuf>, String> {
+    /// thumbnails folder by file name, size and modification time: only the ones not there
+    /// are made. `opening` is the number the viewer gave to this opening of the clip, higher
+    /// each time. An empty list when [`leave`](Self::leave), or a delete or a restore of the
+    /// clip, stopped them.
+    pub fn timeline(&self, path: &str, count: usize, opening: u64) -> Result<Vec<PathBuf>, String> {
         let ffmpeg = self.media.as_ref().ok_or("ffmpeg.exe was not found")?;
         let source = PathBuf::from(native_path(path));
+        let reading = self.readings.timeline(&source, opening);
+        if reading.is_stopped() {
+            return Ok(vec![]); // and its file can be gone
+        }
         let duration = mp4::probe(&source)?.duration_ms as f64 / 1000.0;
         let dir = self.timeline_dir(&source);
         let frames: Vec<(f64, PathBuf)> = (0..count).map(|i| ((i as f64 + 0.5) * duration / count as f64, dir.join(format!("{i:02}.jpg")))).collect();
-        if !frames.iter().all(|(_, p)| p.exists()) {
+        let missing: Vec<(f64, PathBuf)> = frames.iter().filter(|(_, file)| !is_whole_jpeg(file)).cloned().collect();
+        for group in missing.chunks(FRAMES_AT_ONCE) {
+            if reading.is_stopped() {
+                return Ok(vec![]);
+            }
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let _reading = self.reading(&source);
-            ffmpeg.frames(&source, &frames, 192)?;
+            ffmpeg.frames(&source, group, 192)?;
         }
         Ok(frames.into_iter().map(|(_, p)| p).collect())
     }
 
+    /// The viewer let go of what it opened up to `opening`: the timelines asked for then
+    /// stop, even one whose call is still on its way, and what they made stays.
+    pub fn leave(&self, opening: u64) {
+        self.readings.leave(opening);
+    }
+
     /// A small picture of the session `path` at `at` seconds (spec library.sessions), for
     /// its trim bar, which shows a few minutes at a time, and its list of markers; kept
-    /// with the timeline frames. The session can be deleted meanwhile, unlike a clip
-    /// whose timeline is made: a picture takes a fraction of a second, which a delete
-    /// waits for ([`storage::rename_when_free`]).
+    /// with the timeline frames. A delete of the session does not stop it, as it does a
+    /// timeline: a picture takes a fraction of a second, which a delete waits for
+    /// ([`storage::rename_when_free`]).
     pub fn still(&self, path: &str, at: f64) -> Result<PathBuf, String> {
         let ffmpeg = self.media.as_ref().ok_or("ffmpeg.exe was not found")?;
         let source = PathBuf::from(native_path(path));
@@ -695,6 +730,11 @@ impl Library {
 /// How long before the end of a session its last picture is, in seconds: FFmpeg gives none
 /// past the last frame, and the sound can last a little longer than the video.
 const LAST_STILL: f64 = 0.25;
+
+/// Whether `file` is a JPEG with its end: FFmpeg ends with Laurel, and can leave a part.
+fn is_whole_jpeg(file: &Path) -> bool {
+    std::fs::read(file).is_ok_and(|bytes| bytes.starts_with(b"\xFF\xD8") && bytes.ends_with(b"\xFF\xD9"))
+}
 
 /// `<stem> (trim).mp4`, or `(trim 2)` and up when taken; a trim of a trim keeps
 /// one "(trim N)" instead of piling them up.

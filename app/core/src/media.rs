@@ -11,6 +11,9 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+/// How many frames of a timeline FFmpeg makes at a time, each in a process of its own.
+pub const FRAMES_AT_ONCE: usize = 4;
+
 /// What the library asks of FFmpeg. Each call writes its output file, replacing one
 /// already there, and returns an error with FFmpeg's reason when it cannot.
 pub trait Media: Send + Sync {
@@ -145,9 +148,9 @@ impl Media for Ffmpeg {
         self.run(&thumbnail_args(input, output, at_secs))
     }
 
-    /// Four ffmpeg processes at a time.
+    /// [`FRAMES_AT_ONCE`] ffmpeg processes at a time.
     fn frames(&self, input: &Path, outputs: &[(f64, PathBuf)], width: u32) -> Result<(), String> {
-        for chunk in outputs.chunks(4) {
+        for chunk in outputs.chunks(FRAMES_AT_ONCE) {
             let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
                 let handles: Vec<_> = chunk.iter().map(|(at, out)| scope.spawn(move || self.run(&frame_args(input, out, *at, width)))).collect();
                 handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("frame thread panicked".into()))).collect()

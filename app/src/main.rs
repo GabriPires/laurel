@@ -771,13 +771,6 @@ fn set_settings(app: AppHandle, settings: Value) -> Result<Value, String> {
     log!("settings: {}", new.to_json());
     app.state::<Arc<Detector>>().set_screen(screen);
     app.state::<Arc<Detector>>().set_sessions(new.records_sessions());
-    if fewer_days {
-        let removed = app.state::<Arc<Library>>().expire(new.deleted_days, new.recycle);
-        if !removed.is_empty() {
-            log!("recently deleted: {} item(s) past {} day(s) removed", removed.len(), new.deleted_days);
-            let _ = app.emit("library-changed", Value::Null);
-        }
-    }
     if language_changed {
         // The tray and the next notices change now; the main window reloads itself.
         i18n::set(&new.language);
@@ -813,7 +806,14 @@ fn set_settings(app: AppHandle, settings: Value) -> Result<Value, String> {
         log!("settings: video changed, restarting the engine");
         app.state::<Engine>().restart();
     }
-    storage::enforce_limits(&app);
+    // Away from the window's thread: a removal can wait for FFmpeg to let go of a clip.
+    let removing = app.clone();
+    std::thread::spawn(move || {
+        if fewer_days {
+            remove_expired(&removing);
+        }
+        storage::enforce_limits(&removing);
+    });
     Ok(get_settings(app))
 }
 
@@ -1246,14 +1246,15 @@ async fn library_replace_with_trim(app: AppHandle, original: String, copy: Strin
 
 /// What the trim needs from a clip or a session (spec edit.trim): the times of its frames
 /// (`mp4::VideoFrames::runs`) and of its keyframes, and, with `pictures`, the small frames
-/// of a clip's timeline; a session's come one by one (`library_still`).
+/// of a clip's timeline; a session's come one by one (`library_still`). `opening` is the
+/// number of the viewer's opening that asks, for `library_leave`.
 #[tauri::command]
-async fn library_trim_info(app: AppHandle, path: String, pictures: bool) -> Result<Value, String> {
+async fn library_trim_info(app: AppHandle, path: String, pictures: bool, opening: u64) -> Result<Value, String> {
     let library = app.state::<Arc<Library>>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let video = library.video_frames(&path).unwrap_or_default();
         let runs: Vec<Value> = video.runs().iter().map(|r| json!({ "start": r.start, "step": r.step, "count": r.count })).collect();
-        let frames = if pictures { library.timeline(&path, 12) } else { Ok(vec![]) };
+        let frames = if pictures { library.timeline(&path, 12, opening) } else { Ok(vec![]) };
         let frames = frames.unwrap_or_else(|e| {
             log!("trim timeline of {path}: {e}");
             vec![]
@@ -1262,6 +1263,13 @@ async fn library_trim_info(app: AppHandle, path: String, pictures: bool) -> Resu
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// The viewer let go of what it opened up to `opening`: the frames of its timeline that
+/// are not made yet wait for the next time.
+#[tauri::command]
+fn library_leave(library: tauri::State<'_, Arc<Library>>, opening: u64) {
+    library.leave(opening);
 }
 
 /// A small picture of a session at a moment (spec library.sessions), for the trim bar and
@@ -1318,16 +1326,20 @@ async fn library_purge(app: AppHandle, paths: Option<Vec<String>>) -> Result<Val
     Ok(result)
 }
 
-/// Removes for good the deleted items whose days are up (spec library.trash), now
-/// and every ten minutes.
+/// Removes for good the deleted items whose days are up (spec library.trash).
+fn remove_expired(app: &AppHandle) {
+    let settings = app.state::<Arc<Store>>().get();
+    let removed = app.state::<Arc<Library>>().expire(settings.deleted_days, settings.recycle);
+    if !removed.is_empty() {
+        log!("recently deleted: {} item(s) past {} day(s) removed", removed.len(), settings.deleted_days);
+        storage::tell_library_changed(app);
+    }
+}
+
+/// The same, now and every ten minutes.
 fn watch_deleted(app: AppHandle) {
     std::thread::spawn(move || loop {
-        let settings = app.state::<Arc<Store>>().get();
-        let removed = app.state::<Arc<Library>>().expire(settings.deleted_days, settings.recycle);
-        if !removed.is_empty() {
-            log!("recently deleted: {} item(s) past {} day(s) removed", removed.len(), settings.deleted_days);
-            storage::tell_library_changed(&app);
-        }
+        remove_expired(&app);
         std::thread::sleep(Duration::from_secs(600));
     });
 }
@@ -3351,6 +3363,7 @@ fn main() {
             library_trim,
             library_replace_with_trim,
             library_trim_info,
+            library_leave,
             library_still,
             library_marker,
             library_keep,

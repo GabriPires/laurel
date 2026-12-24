@@ -200,7 +200,15 @@ impl SizeLimits {
 /// returns the removed paths. A removal that fails stops it, with a line in `log`.
 pub fn enforce_clips_limit(library: &Library, limit: u64, recycle: bool, log: &dyn Fn(&str)) -> Vec<String> {
     let over = |_: &String| library.total_size(Space::Clips) > limit; // measured before each one
-    library.removable(Space::Clips).into_iter().take_while(over).take_while(|path| remove(library, path, recycle, log)).collect()
+    let mut removed = Vec::new();
+    for path in library.removable(Space::Clips).into_iter().take_while(over) {
+        match remove(library, &path, recycle, log) {
+            Ok(true) => removed.push(path),
+            Ok(false) => {}
+            Err(()) => break,
+        }
+    }
+    removed
 }
 
 /// The sessions' size limit, which removes them in the same order. It counts the ones
@@ -213,7 +221,7 @@ pub fn enforce_sessions_limit(library: &Library, limit: u64, open_sessions: &[St
     let last = library.last_session();
     let over = |_: &String| sessions_size(library, open_sessions) > limit; // before each one
     let removable = library.removable(Space::Sessions).into_iter().filter(|path| Some(path) != last.as_ref());
-    removable.take_while(over).filter(|path| remove(library, path, false, log)).collect()
+    removable.take_while(over).filter(|path| remove(library, path, false, log) == Ok(true)).collect()
 }
 
 /// How much of the disk the sessions take, with the ones still being written
@@ -225,14 +233,10 @@ pub fn sessions_size(library: &Library, open_sessions: &[String]) -> u64 {
     library.total_size(Space::Sessions) + open_sessions.iter().filter(|file| Some(*file) != last.as_ref()).map(on_disk).sum::<u64>()
 }
 
-/// Removes an item for its size limit; whether it left. One that did not has a line in
-/// `log`.
-fn remove(library: &Library, path: &str, recycle: bool, log: &dyn Fn(&str)) -> bool {
-    let removed = library.purge(path, recycle);
-    if let Err(e) = &removed {
-        log(&format!("storage limit: could not remove {}: {e}", Path::new(path).file_name().unwrap_or_default().to_string_lossy()));
-    }
-    removed.is_ok()
+/// Removes an item for its size limit; whether it left, as one marked to keep meanwhile
+/// stays. An error has a line in `log`.
+fn remove(library: &Library, path: &str, recycle: bool, log: &dyn Fn(&str)) -> Result<bool, ()> {
+    library.purge_over_limit(path, recycle).map_err(|e| log(&format!("storage limit: could not remove {}: {e}", Path::new(path).file_name().unwrap_or_default().to_string_lossy())))
 }
 
 /// Moves every indexed item from the old capture folder to the new one, those in

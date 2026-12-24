@@ -471,7 +471,7 @@
   "Waiting for the engine": "Esperando o motor",
   "Watching the achievements of {game}.": "Acompanhando as conquistas de {game}.",
   "Watching the achievements of {game}: {unlocked} of {n} unlocked.": "Acompanhando as conquistas de {game}: {unlocked} de {n} desbloqueadas.",
-  "What Laurel and its recording engine wrote down, with the time of each line, for the last five sessions. Save logs to send makes one .zip in Downloads for a bug report, with your Windows user name hidden.": "O que o Laurel e o motor de gravação registraram, com a hora de cada linha, nas últimas cinco sessões. Salvar logs para enviar gera um único .zip em Downloads para relatar um problema, com o seu nome de usuário do Windows escondido.",
+  "What Laurel and its recording engine wrote down, with the time of each line, for the last five times Laurel was open. Save logs to send makes one .zip in Downloads for a bug report, with your Windows user name hidden.": "O que o Laurel e o motor de gravação registraram, com a hora de cada linha, nas últimas cinco vezes em que o Laurel esteve aberto. Salvar logs para enviar gera um único .zip em Downloads para relatar um problema, com o seu nome de usuário do Windows escondido.",
   "What Laurel records, and when.": "O que o Laurel grava, e quando.",
   "What every clip holds.": "O que cada clipe guarda.",
   "What the recording engine is doing, for when something looks wrong.": "O que o motor de gravação está fazendo, para quando algo parecer errado.",

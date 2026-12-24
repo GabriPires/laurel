@@ -433,7 +433,9 @@ $('deleted-yes').onclick = async () => {
   $('deleted-confirm').hidden = true;
   try {
     const result = await invoke('library_purge', {});
-    $('settings-status').textContent = tp(result.items.length, '{n} item deleted for good', '{n} items deleted for good');
+    const n = result.items.length;
+    if (result.failed.length) tellFailure(t('Could not delete: {error}', { error: result.failed.join('; ') }), n);
+    $('settings-status').textContent = n || !result.failed.length ? tp(n, '{n} item deleted for good', '{n} items deleted for good') : '';
   } catch (e) {
     $('settings-status').textContent = t('Could not delete: {error}', { error: e });
   }
