@@ -1,5 +1,5 @@
 //! Capture folder, file names and space limits (specs storage.location,
-//! storage.limits): where clips and screenshots go (the user's folder, else
+//! storage.limits): where clips, screenshots and sessions go (the user's folder, else
 //! Videos\Laurel), with the rules of laurel_app_core::storage given the settings,
 //! Windows' clock and free space, and the app's log.
 
@@ -7,11 +7,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager};
 
-use laurel_app_core::storage::{self, DiskGuard, GB};
+use laurel_app_core::library::Space;
+use laurel_app_core::storage::{self, DiskGuard, SizeLimits, GB};
 pub use laurel_app_core::storage::{check_writable, move_items, unique};
 
-use crate::library::Library;
+use crate::detect::Detector;
+use crate::library::{Dirs, Library};
+use crate::log::log;
 use crate::settings::Store;
 use crate::win;
 
@@ -21,11 +25,41 @@ pub struct Storage {
     /// so it never writes into the user's folder).
     override_folder: Option<PathBuf>,
     guard: DiskGuard,
+    limits: SizeLimits,
+}
+
+/// Applies the size limits (spec storage.limits), with the sessions still being written,
+/// and tells the windows what left.
+pub fn enforce_limits(app: &AppHandle) {
+    let storage = app.state::<Arc<Storage>>();
+    let open_sessions = app.state::<Arc<Detector>>().open_sessions();
+    let removed = storage.limits.enforce(&app.state::<Arc<Library>>(), &storage.store.get(), &open_sessions, &crate::log::line);
+    if !removed.is_empty() {
+        log!("storage limit: removed {removed:?}");
+        let _ = app.emit("storage-pruned", json!({ "paths": removed }));
+        tell_library_changed(app);
+    }
+}
+
+/// The room the library takes and the drive has, for the windows.
+pub fn state(app: &AppHandle) -> Value {
+    app.state::<Arc<Storage>>().state(&app.state::<Arc<Library>>(), &app.state::<Arc<Detector>>().open_sessions())
+}
+
+/// Tells the windows of [`state`].
+pub fn tell_state(app: &AppHandle) {
+    let _ = app.emit("storage-state", state(app));
+}
+
+/// Tells the windows that the library and the room it takes changed.
+pub fn tell_library_changed(app: &AppHandle) {
+    let _ = app.emit("library-changed", Value::Null);
+    tell_state(app);
 }
 
 impl Storage {
     pub fn new(store: Arc<Store>, override_folder: Option<PathBuf>) -> Storage {
-        Storage { store, override_folder, guard: DiskGuard::default() }
+        Storage { store, override_folder, guard: DiskGuard::default(), limits: SizeLimits::default() }
     }
 
     /// The capture folder: the user's choice, else Videos\Laurel.
@@ -40,12 +74,9 @@ impl Storage {
         win::videos_folder().unwrap_or_else(|| PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Videos")).join("Laurel")
     }
 
-    pub fn clips_dir(&self) -> PathBuf {
-        self.folder().join("Clips")
-    }
-
-    pub fn screenshots_dir(&self) -> PathBuf {
-        self.folder().join("Screenshots")
+    /// Its folders of clips, screenshots and sessions.
+    pub fn dirs(&self) -> Dirs {
+        Dirs::of(&self.folder())
     }
 
     /// Renames a file the engine just saved after the naming pattern (fields
@@ -61,21 +92,16 @@ impl Storage {
         storage::apply_naming(saved, &self.store.get().naming, game, extra, thumbs_dir, &win::date_time, &crate::log::line)
     }
 
-    /// Removes items until the capture folder fits the limit, Recently deleted
-    /// first, then the oldest items not marked to keep; returns the removed paths.
-    pub fn enforce_limit(&self, library: &Library) -> Vec<String> {
-        let settings = self.store.get();
-        if !settings.limit_enabled {
-            return Vec::new();
-        }
-        storage::enforce_limit(library, settings.limit_gb as u64 * GB, settings.recycle, &crate::log::line)
-    }
-
     /// Free bytes on the capture drive and the configured minimum.
     pub fn free_space(&self) -> (Option<u64>, u64) {
         let folder = self.folder();
         let probe = if folder.exists() { folder } else { folder.parent().map(Path::to_path_buf).unwrap_or(folder) };
-        (win::free_bytes(&probe), self.store.get().min_free_gb as u64 * GB)
+        (win::free_bytes(&probe), self.min_free())
+    }
+
+    /// The free bytes that the player wants left on the drive.
+    pub fn min_free(&self) -> u64 {
+        self.store.get().min_free_gb as u64 * GB
     }
 
     /// Whether recording should pause (`Some(true)`), resume (`Some(false)`) or
@@ -89,14 +115,19 @@ impl Storage {
         self.guard.is_paused()
     }
 
-    pub fn state(&self, library: &Library) -> Value {
+    fn state(&self, library: &Library, open_sessions: &[String]) -> Value {
         let (free, min) = self.free_space();
-        let (deleted_count, deleted_bytes) = library.deleted_size();
+        let (clips, clips_bytes) = library.deleted_size(Space::Clips);
+        let (sessions, sessions_bytes) = library.deleted_size(Space::Sessions);
         json!({
             "folder": self.folder(),
-            "usedBytes": library.total_size(),
-            "deletedCount": deleted_count,
-            "deletedBytes": deleted_bytes,
+            // Of the clips and screenshots, which have a size limit, and of the sessions,
+            // which have another one.
+            "clipsBytes": library.total_size(Space::Clips),
+            "sessionsBytes": storage::sessions_size(library, open_sessions),
+            "deletedCount": clips + sessions,
+            "deletedBytes": clips_bytes + sessions_bytes,
+            "deletedSessions": { "count": sessions, "bytes": sessions_bytes },
             "freeBytes": free,
             "minFreeBytes": min,
             "pausedForDisk": self.is_paused(),

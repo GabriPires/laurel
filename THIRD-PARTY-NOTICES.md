@@ -14,8 +14,9 @@ Laurel's own icons (`app/icons/`) are drawn by `tools/make-icons.mjs`.
 
 ## Downloaded at build time, not kept here
 
-- **OBS Studio 32.1.2** (libobs and the plugins `win-capture`, `win-wasapi`, `obs-ffmpeg`, `obs-x264`, `obs-nvenc`, `obs-qsv11`, `obs-filters`), GPL-2.0-or-later. `tools/obs-runtime.py` takes them from the official release on GitHub, checked against a pinned SHA-256, and keeps the GPL text and a source notice in the runtime's `licenses/` folder. The runtime also carries the libraries OBS ships with those plugins (for example FFmpeg's libraries), under their own licenses. Source: https://github.com/obsproject/obs-studio/tree/32.1.2.
+- **OBS Studio 32.1.2** (libobs and the plugins `win-capture`, `win-wasapi`, `obs-ffmpeg`, `obs-x264`, `obs-nvenc`, `obs-qsv11`, `obs-filters`, `obs-outputs`), GPL-2.0-or-later. `tools/obs-runtime.py` takes them from the official release on GitHub, checked against a pinned SHA-256, and keeps the GPL text and a source notice in the runtime's `licenses/` folder. The runtime also carries the libraries OBS ships with those plugins (for example FFmpeg's libraries), under their own licenses. Source: https://github.com/obsproject/obs-studio/tree/32.1.2.
 - **RNNoise** and **SpeexDSP**, linked by OBS's obs-deps into the `obs-filters` plugin for the microphone's noise suppression, BSD-3-Clause; their license texts are under "RNNoise and SpeexDSP licenses" below.
+- **Mbed TLS** (Apache-2.0 or GPL-2.0-or-later; used here under the GPL), linked by OBS's obs-deps into `obs-outputs`, `librist.dll` and `srt.dll`. The `obs-outputs` plugin, there for the MP4 output that records sessions, also carries parts of OBS's own source with other licenses, for streaming outputs Laurel does not use: **librtmp** (LGPL-2.1-or-later), with base64 code of **libb64** and an MD5 implementation by Alexander Peslyak (both in the public domain), and Twitch's **happy-eyeballs** (MIT; its license text is under "happy-eyeballs license" below).
 - **FFmpeg 7.1.1** (`ffmpeg.exe`, the command-line program only) for trims, thumbnails and the timeline. `tools/ffmpeg-build.py` builds it, unmodified, from the official release (https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz, checked against a pinned SHA-256) and links it to the FFmpeg 7.1.1 libraries of the OBS runtime, which OBS's obs-deps builds with `--enable-gpl --enable-version3`; this FFmpeg build is therefore GPL-3.0-or-later. The runtime's `licenses/` folder keeps the GPL 3 text and a notice with the source and the build options.
 - **Rust crates**, among them Tauri 2 and rusqlite with a bundled SQLite (public domain). Their licenses are permissive (MIT, Apache-2.0, BSD, Zlib, Unicode-3.0, MPL-2.0 and similar); `Cargo.lock` pins every crate and version.
 
@@ -115,6 +116,32 @@ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## happy-eyeballs license
+
+The `obs-outputs` plugin of the OBS runtime carries happy-eyeballs, from OBS Studio's own source (`shared/happy-eyeballs`):
+
+```
+Copyright (c) 2023 Twitch Interactive, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
 
 ## Trademarks

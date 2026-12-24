@@ -10,6 +10,8 @@ const RATE: u32 = 44_100;
 pub enum Alert {
     /// Two rising notes (A5, E6).
     Clip,
+    /// One note struck twice (D6): a marker put in a session.
+    Marker,
     /// One short high note (G6).
     Screenshot,
     /// Two falling low notes (G4, E-flat 4).
@@ -22,6 +24,7 @@ impl Alert {
     fn notes(self) -> &'static [(f32, u32)] {
         match self {
             Alert::Clip => &[(880.0, 90), (1318.5, 170)],
+            Alert::Marker => &[(1174.7, 60), (1174.7, 110)],
             Alert::Screenshot => &[(1568.0, 80)],
             Alert::Error => &[(392.0, 150), (311.1, 240)],
             Alert::AutoClip => &[(1318.5, 80), (1568.0, 80), (2093.0, 200)],
@@ -32,6 +35,7 @@ impl Alert {
 /// The alert sounds rendered at one volume.
 pub struct Sounds {
     clip: &'static [u8],
+    marker: &'static [u8],
     screenshot: &'static [u8],
     error: &'static [u8],
     auto_clip: &'static [u8],
@@ -43,12 +47,13 @@ impl Sounds {
     pub fn new(volume: u8) -> Sounds {
         let gain = (volume.min(100) as f32 / 100.0).powi(2);
         let render = |a: Alert| -> &'static [u8] { Box::leak(wav(a.notes(), gain).into_boxed_slice()) };
-        Sounds { clip: render(Alert::Clip), screenshot: render(Alert::Screenshot), error: render(Alert::Error), auto_clip: render(Alert::AutoClip) }
+        Sounds { clip: render(Alert::Clip), marker: render(Alert::Marker), screenshot: render(Alert::Screenshot), error: render(Alert::Error), auto_clip: render(Alert::AutoClip) }
     }
 
     pub fn play(&self, alert: Alert) {
         crate::win::play_wav(match alert {
             Alert::Clip => self.clip,
+            Alert::Marker => self.marker,
             Alert::Screenshot => self.screenshot,
             Alert::Error => self.error,
             Alert::AutoClip => self.auto_clip,

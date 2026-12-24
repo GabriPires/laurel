@@ -1,11 +1,11 @@
 //! A37 of the stability tests: in package 10, Minecraft on a laptop that encodes
 //! with the copy encoder (A28) had stretches in which the encoder skipped 40.1% to
 //! 95.4% of the frames, and engine.log showed it only in OBS's summary when the
-//! recording stopped. While the replay buffer records, a thread samples OBS's
-//! frame counters every 2 s and writes a line for each minute in which the encoder
+//! recording stopped. While the replay buffer or a session records, a thread samples
+//! OBS's frame counters every 2 s and writes a line for each minute in which the encoder
 //! skipped more than 5% of the frames, and one for the first minute back at 5% or
 //! less (the rule is laurel_engine_core::frames), with what the recorder records
-//! and the encoder. A normal session writes none.
+//! and the encoder. A normal run of the engine writes none.
 
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use laurel_engine_core::frames::{Minute, Report, Sample, SkipWatch, SKIPPED_ABOVE_PERCENT};
 
-use crate::obs::{self, WeakOutput};
+use crate::obs::{self, WatchedOutput};
 
 /// How often the watch samples the counters.
 const POLL: Duration = Duration::from_secs(2);
@@ -26,8 +26,9 @@ pub struct Watch {
     thread: Option<JoinHandle<()>>,
 }
 
-/// Starts the watch on the replay buffer `output`.
-pub fn start(output: WeakOutput) -> Watch {
+/// Starts the watch on the recorder's `outputs`: it records while any of them runs.
+/// They share the encoder, whose counters OBS zeroes when the first of them starts.
+pub fn start(outputs: Vec<WatchedOutput>) -> Watch {
     let description = Arc::new(Mutex::new(String::new()));
     let (stop, stopped) = channel::<()>();
     let recorded = description.clone();
@@ -40,7 +41,7 @@ pub fn start(output: WeakOutput) -> Watch {
                     Err(RecvTimeoutError::Timeout) => {}
                     Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
                 }
-                let recording = output.state().is_some_and(|(active, _)| active);
+                let recording = outputs.iter().any(|output| output.frames().is_some());
                 let recorded = recorded.lock().unwrap().clone();
                 let sample = recording.then(|| Sample { counts: obs::frame_counts(), recorded: &recorded });
                 if let Some(report) = watch.sample(Instant::now(), sample) {

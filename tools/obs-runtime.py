@@ -20,8 +20,9 @@ Usage:
   python3 -I tools/obs-runtime.py fetch           download the zip and check its SHA-256
   python3 -I tools/obs-runtime.py stage <dest>    fetch if needed, then stage into <dest>
   python3 -I tools/obs-runtime.py verify <dest>   check the staged files against the manifest
-  python3 -I tools/obs-runtime.py source          extract the pinned source's win-capture, shared
-                                                  and libobs folders into the cache, for reading
+  python3 -I tools/obs-runtime.py source          extract the pinned source's win-capture,
+                                                  obs-outputs, obs-ffmpeg, shared and libobs
+                                                  folders into the cache, for reading
                                                   (the engine depends on some of their internals:
                                                   wiki/projeto/runtime-obs.md); prints the folder
 """
@@ -43,11 +44,11 @@ SOURCES_NAME = f"OBS-Studio-{VERSION}-Sources.tar.gz"
 SOURCES_SHA256 = "c6532380c68a75327fe8b551461adeca8f184dcbe4015096251a6de76362a554"
 SOURCES_URL = f"https://github.com/obsproject/obs-studio/releases/download/{VERSION}/{SOURCES_NAME}"
 # The folders of the source that `source` extracts.
-SOURCE_PARTS = ("plugins/win-capture/", "shared/", "libobs/")
+SOURCE_PARTS = ("plugins/win-capture/", "plugins/obs-outputs/", "plugins/obs-ffmpeg/", "shared/", "libobs/")
 # Pre-built dependencies used by this OBS release (CMakePresets.json at the tag).
 OBS_DEPS_VERSION = "2025-08-23"
 
-MODULES = ["win-capture", "win-wasapi", "obs-ffmpeg", "obs-x264", "obs-nvenc", "obs-qsv11", "obs-filters"]
+MODULES = ["win-capture", "win-wasapi", "obs-ffmpeg", "obs-x264", "obs-nvenc", "obs-qsv11", "obs-filters", "obs-outputs"]
 
 # libobs and the DLLs it and the modules import, plus the helpers that libobs and the
 # encoder modules start from the executable's folder.
@@ -103,7 +104,9 @@ def source() -> Path:
     tools/gpl-sources.py keeps for the releases is used when it is there."""
     dest = cache_dir() / f"source-{VERSION}"
     done = dest / ".complete"
-    if done.exists():
+    # The parts too, so that a folder extracted before one was added gets it.
+    contents = f"{SOURCES_NAME} {SOURCES_SHA256} {' '.join(SOURCE_PARTS)}\n"
+    if done.exists() and done.read_text() == contents:
         return dest
     archive = cache_dir().parent / "gpl-sources" / "archives" / SOURCES_NAME
     archive = download(SOURCES_URL, SOURCES_SHA256, archive if archive.exists() else cache_dir() / SOURCES_NAME)
@@ -115,7 +118,7 @@ def source() -> Path:
                 member.name = inner
                 members.append(member)
         t.extractall(dest, members=members, filter="data")
-    done.write_text(f"{SOURCES_NAME} {SOURCES_SHA256}\n")
+    done.write_text(contents)
     print(f"[obs-runtime] extracted {len(members)} entries of {SOURCES_NAME} into {dest}", file=sys.stderr)
     return dest
 
@@ -155,10 +158,15 @@ later (gplv2.txt in this folder). Corresponding source code:
     and {SOURCES_NAME} (SHA-256 {SOURCES_SHA256})
     in https://github.com/obsproject/obs-studio/releases/tag/{VERSION}
   Pre-built dependencies of this release (FFmpeg, x264, libcurl, librist, SRT, zlib,
-  and RNNoise and SpeexDSP, linked into obs-filters.dll):
+  RNNoise and SpeexDSP, linked into obs-filters.dll, and Mbed TLS, linked into
+  obs-outputs.dll, librist.dll and srt.dll):
     obs-deps {OBS_DEPS_VERSION}, https://github.com/obsproject/obs-deps/releases/tag/{OBS_DEPS_VERSION}
 Each Laurel release also carries all of this source, with the libraries obs-deps
 builds into these files, in Laurel-<version>-sources.zip (tools/gpl-sources.py).
+
+obs-outputs.dll is here for its MP4 output, which records sessions. It also holds
+OBS's streaming outputs, with librtmp (GNU LGPL, version 2.1 or later) in its source;
+Laurel does not use them, and the plugin opens no connection when it loads.
 """
 
 

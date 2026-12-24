@@ -1,4 +1,4 @@
-//! A24 and A25 of the stability tests: the engine watches its own health and, when
+//! A24 and A25 of the stability tests, and issue #59: the engine watches its own health and, when
 //! it can no longer record, ends so that the app starts a new engine.
 //!
 //! A24: the libobs graphics device (Direct3D 11) can be lost: DXGI_ERROR_DEVICE_REMOVED
@@ -11,17 +11,27 @@
 //! A25: with no video frame encoded, libobs keeps every audio encoder's input without
 //! limit (obs-encoder.c buffer_audio) and the replay buffer's stop waits for a packet
 //! that never comes, so the output stays active; the engine ran out of memory hours
-//! later. The watch ends the engine once an active replay buffer has gone 20 s
-//! without a new video frame, whatever the cause.
+//! later. The watch ends the engine once an output that runs, the replay buffer or
+//! the session, has gone 20 s without a new video frame, whatever the cause (the rule
+//! is laurel_engine_core::stall). For a session it can also be the disk: OBS holds up
+//! to 256 MB for a file that does not take them, and then holds the encoder. A session
+//! whose output stopped is not watched while the rest of the file is written.
+//!
+//! Issue #59: an encoder that fails in the middle of a recording is not started again.
+//! OBS stops a texture encoder on the thread that encodes, which then waits forever for
+//! itself (stop_gpu_encode in obs.c), and every output that starts later waits too; any
+//! encoder's failure also leaves the outputs that were not running with a stop that
+//! ends their next start. The engine ends at once, and the app starts another.
 //!
 //! Also, after a driver install the high-performance GPU may come back after the
-//! engine started on the other one (A13): while the replay buffer is stopped, the
-//! engine ends when the automatic choice of GPU (gpu.rs) is the high-performance GPU
+//! engine started on the other one (A13): while nothing is recorded, the engine
+//! ends when the automatic choice of GPU (gpu.rs) is the high-performance GPU
 //! and not its own, at two checks in a row (so a failed query cannot restart
 //! engines one after another).
 //!
-//! Every 2 s the watch thread checks the device, and the output; OBS's own "Device
-//! Removed Reason" line and the shared-texture watch (recorder.rs) wake it at once.
+//! Every 2 s the watch thread checks the device, and the outputs; OBS's own "Device
+//! Removed Reason" line, the shared-texture watch (recorder.rs) and an encoder's
+//! failure wake it at once.
 //! On a problem it logs why, tells the app ("unhealthy"), and hands the problem to
 //! the main thread, which shuts libobs down in order (releasing a game's hook) and
 //! exits with the problem's code. A shutdown that hangs (the destroy of a stuck
@@ -33,22 +43,21 @@ use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use laurel_engine_core::stall::StallWatch;
 use serde_json::json;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
 use crate::gpu;
-use crate::obs::{ffi, WeakOutput};
+use crate::obs::{ffi, WatchedOutput};
 
 /// Exit codes the app names (app/src/engine.rs describe_exit).
 pub const EXIT_DEVICE_LOST: i32 = 60;
 pub const EXIT_STALLED: i32 = 61;
 pub const EXIT_GPU_CHANGED: i32 = 62;
+pub const EXIT_ENCODER_FAILED: i32 = 63;
 
 const POLL: Duration = Duration::from_secs(2);
-/// Polls without a new video frame, with the replay buffer active, before the
-/// engine ends (20 s): a healthy one gets about one frame per output frame.
-const STALL_POLLS: u32 = 10;
 /// Polls between two checks of the GPU choice (30 s), while not recording.
 const GPU_POLLS: u32 = 15;
 /// How long the main thread gets to shut down in order after a problem.
@@ -64,14 +73,17 @@ pub struct Problem {
 }
 
 /// Test hooks (the "simulateHealth" request and the `simulate` script command):
-/// they stand in for a lost device or a replay buffer without video, which cannot be
-/// caused on a working PC. `STALL_HANG` also holds the shutdown, as a stuck output's
+/// they stand in for a lost device or a recording without video, which cannot be
+/// caused on a working PC (a failed encoder neither: see `simulate`). `STALL_HANG` also holds the shutdown, as a stuck output's
 /// destroy does, so that the forced end is tested too.
 const SIM_NONE: u8 = 0;
 const SIM_DEVICE: u8 = 1;
 const SIM_STALL: u8 = 2;
 const SIM_STALL_HANG: u8 = 3;
 static SIMULATED: AtomicU8 = AtomicU8::new(SIM_NONE);
+
+/// Why an encoder failed, once one did (see `encoder_failed`).
+static ENCODER_FAILURE: Mutex<Option<String>> = Mutex::new(None);
 
 enum Control {
     Wake,
@@ -105,13 +117,25 @@ pub fn wake() {
     }
 }
 
-/// Starts a test problem: "device", "stall" or "stall-hang".
+/// An encoder failed while an output ran; `message` is OBS's, empty without one.
+pub fn encoder_failed(message: &str) {
+    let why = if message.is_empty() { "the encoder failed".to_string() } else { format!("the encoder failed: {message}") };
+    ENCODER_FAILURE.lock().unwrap().get_or_insert(why);
+    wake();
+}
+
+/// Starts a test problem: "device", "stall", "stall-hang" or "encoder".
 pub fn simulate(kind: &str) -> Result<(), String> {
     let value = match kind {
+        "encoder" => {
+            log!("[laurel] health: simulating {kind}");
+            encoder_failed("simulated");
+            return Ok(());
+        }
         "device" => SIM_DEVICE,
         "stall" => SIM_STALL,
         "stall-hang" => SIM_STALL_HANG,
-        other => return Err(format!("bad health problem {other}, expected device, stall or stall-hang")),
+        other => return Err(format!("bad health problem {other}, expected device, stall, stall-hang or encoder")),
     };
     SIMULATED.store(value, Ordering::SeqCst);
     log!("[laurel] health: simulating {kind}");
@@ -157,20 +181,20 @@ pub fn device_lost() -> Option<String> {
     Some(format!("0x{code:08X} ({})", removed_name(code)))
 }
 
-/// Starts the watch. `output` is the replay buffer (none without one); `adapter`
+/// Starts the watch. `outputs` are the recorder's (none with --no-output); `adapter`
 /// is the GPU the engine renders on when gpu.rs chose it (not with `--adapter`).
 /// `raise` gets the problem on the watch thread; the main thread then shuts down.
-pub fn start(output: Option<WeakOutput>, adapter: Option<gpu::Adapter>, raise: impl Fn(Problem) + Send + 'static) -> Watch {
+pub fn start(outputs: Vec<WatchedOutput>, adapter: Option<gpu::Adapter>, raise: impl Fn(Problem) + Send + 'static) -> Watch {
     let (tx, rx) = channel();
     *WATCH.lock().unwrap() = Some(tx.clone());
     let device = match device_lost() {
         None => "ok".to_string(),
         Some(reason) => format!("lost ({reason})"),
     };
-    log!("[laurel] health: graphics device {device}; checking it and the replay buffer every {} s", POLL.as_secs());
+    log!("[laurel] health: graphics device {device}; checking it and the recording every {} s", POLL.as_secs());
     let thread = std::thread::Builder::new()
         .name("laurel: health".into())
-        .spawn(move || watch(output, adapter, rx, raise))
+        .spawn(move || watch(outputs, adapter, rx, raise))
         .map_err(|e| log!("[laurel] health: no thread for the checks: {e}"))
         .ok();
     Watch { control: tx, thread }
@@ -180,14 +204,12 @@ pub fn start(output: Option<WeakOutput>, adapter: Option<gpu::Adapter>, raise: i
 #[derive(Default)]
 struct Seen {
     polls: u32,
-    /// Video frames the replay buffer had at the last poll, and polls since it got one.
-    frames: Option<i32>,
-    still: u32,
+    stall: StallWatch,
     /// GPU checks in a row that preferred another GPU.
     other_gpu: u32,
 }
 
-fn watch(output: Option<WeakOutput>, adapter: Option<gpu::Adapter>, control: Receiver<Control>, raise: impl Fn(Problem)) {
+fn watch(outputs: Vec<WatchedOutput>, adapter: Option<gpu::Adapter>, control: Receiver<Control>, raise: impl Fn(Problem)) {
     let mut seen = Seen::default();
     loop {
         let timed = match control.recv_timeout(POLL) {
@@ -195,61 +217,56 @@ fn watch(output: Option<WeakOutput>, adapter: Option<gpu::Adapter>, control: Rec
             Ok(Control::Wake) => false,
             Err(RecvTimeoutError::Timeout) => true,
         };
-        if let Some(problem) = check(output.as_ref(), adapter.as_ref(), timed, &mut seen) {
+        if let Some(problem) = check(&outputs, adapter.as_ref(), timed, &mut seen) {
             end(problem, &raise);
             return;
         }
     }
 }
 
-fn check(output: Option<&WeakOutput>, adapter: Option<&gpu::Adapter>, timed: bool, seen: &mut Seen) -> Option<Problem> {
+fn check(outputs: &[WatchedOutput], adapter: Option<&gpu::Adapter>, timed: bool, seen: &mut Seen) -> Option<Problem> {
     if let Some(reason) = device_lost() {
         return Some(Problem { code: EXIT_DEVICE_LOST, reason: format!("the graphics device was lost: {reason}") });
+    }
+    if let Some(reason) = ENCODER_FAILURE.lock().unwrap().clone() {
+        return Some(Problem { code: EXIT_ENCODER_FAILED, reason });
     }
     if !timed {
         return None;
     }
     seen.polls += 1;
-    let stalled = matches!(SIMULATED.load(Ordering::SeqCst), SIM_STALL | SIM_STALL_HANG);
-    match output.and_then(WeakOutput::state) {
-        Some((true, total)) => {
-            seen.other_gpu = 0;
-            if !stalled && seen.frames != Some(total) {
-                seen.frames = Some(total);
-                seen.still = 0;
-            } else {
-                seen.still += 1;
-            }
-            if seen.still >= STALL_POLLS {
-                let secs = u64::from(seen.still) * POLL.as_secs();
-                let simulated = if stalled { ", simulated" } else { "" };
-                return Some(Problem {
-                    code: EXIT_STALLED,
-                    reason: format!("the replay buffer got no video frame for {secs} s ({total} frames since it started{simulated})"),
-                });
-            }
-        }
-        _ => {
-            seen.frames = None;
-            seen.still = 0;
-            if let Some(current) = adapter.filter(|_| seen.polls % GPU_POLLS == 0) {
-                let now = gpu::choose(None);
-                match now.adapter.filter(|a| now.reason == "high performance" && !a.same_gpu(current)) {
-                    Some(chosen) => {
-                        seen.other_gpu += 1;
-                        if seen.other_gpu >= 2 {
-                            return Some(Problem {
-                                code: EXIT_GPU_CHANGED,
-                                reason: format!("the high-performance GPU is now {}, and the engine renders on {}", chosen.name, current.name),
-                            });
-                        }
-                    }
-                    None => seen.other_gpu = 0,
-                }
-            }
-        }
+    let simulated = matches!(SIMULATED.load(Ordering::SeqCst), SIM_STALL | SIM_STALL_HANG);
+    // The simulated stall: every output that runs has the same count at each poll.
+    let frames: Vec<Option<i32>> = outputs.iter().map(|output| output.frames().map(|frames| if simulated { 0 } else { frames })).collect();
+    if let Some(stalled) = seen.stall.poll(&frames) {
+        let name = outputs[stalled.output].name;
+        // Either output can be the one that shows it, since they share the encoder.
+        let write_error = crate::session::write_error().map_or(String::new(), |e| format!("; writing the session's file failed: {e}"));
+        return Some(Problem {
+            code: EXIT_STALLED,
+            reason: format!(
+                "the {name} got no video frame for {} s ({} frames since it started{}){write_error}",
+                u64::from(stalled.polls) * POLL.as_secs(),
+                stalled.frames,
+                if simulated { ", simulated" } else { "" }
+            ),
+        });
     }
-    None
+    if frames.iter().any(Option::is_some) {
+        seen.other_gpu = 0;
+        return None;
+    }
+    let current = adapter.filter(|_| seen.polls % GPU_POLLS == 0)?;
+    let now = gpu::choose(None);
+    let Some(chosen) = now.adapter.filter(|a| now.reason == "high performance" && !a.same_gpu(current)) else {
+        seen.other_gpu = 0;
+        return None;
+    };
+    seen.other_gpu += 1;
+    (seen.other_gpu >= 2).then(|| Problem {
+        code: EXIT_GPU_CHANGED,
+        reason: format!("the high-performance GPU is now {}, and the engine renders on {}", chosen.name, current.name),
+    })
 }
 
 /// Logs the problem, tells the app, gives the main thread FORCE_EXIT_AFTER to

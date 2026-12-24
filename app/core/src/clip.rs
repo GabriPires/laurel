@@ -1,6 +1,7 @@
 //! A clip request (spec record.replay-buffer): what asked for it, the clip
 //! cooldown that turns a repeated press into one clip (A33 of the stability tests),
-//! and what an engine that stops answering it means (A38).
+//! whether it saves a clip or puts a marker in the session being recorded (spec
+//! clip.bookmarks), and what an engine that stops answering it means (A38).
 
 use std::time::{Duration, Instant};
 
@@ -32,8 +33,8 @@ pub const CLIP_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// One cooldown for the user's requests from the hotkey, the title bar button and
 /// the tray menu. It counts from the last request that went ahead, whether that one
-/// then saved a clip, failed or was refused. Automatic clips are outside it: never
-/// held, and they do not open it.
+/// then saved a clip, put a marker, failed or was refused. Automatic clips are outside
+/// it: never held, and they do not open it.
 #[derive(Debug, Default)]
 pub struct ClipCooldown {
     last: Option<Instant>,
@@ -76,23 +77,38 @@ pub struct Recording {
     pub disk_paused: bool,
     /// Whether the replay buffer runs.
     pub buffer_runs: bool,
+    /// Whether a game's session is recorded, instead of the replay buffer.
+    pub session: bool,
     /// The game that runs as administrator while Laurel does not.
     pub needs_admin: Option<String>,
 }
 
-/// Why a clip request is refused, if it is: recording off first, then the disk,
+/// What a clip request gets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// The last seconds are saved as a clip.
+    Clip,
+    /// The game's session is being recorded, and there is no replay buffer to save a
+    /// clip of: the request puts a marker in it (spec clip.bookmarks).
+    Marker,
+    Refused(Refusal),
+}
+
+/// What a clip request gets. The refusals come in this order: recording off, the disk,
 /// then why no game is recorded.
-pub fn refusal(r: &Recording) -> Option<Refusal> {
+pub fn answer(r: &Recording) -> Answer {
     if !r.enabled {
-        Some(Refusal::RecordingOff)
+        Answer::Refused(Refusal::RecordingOff)
     } else if r.disk_paused {
-        Some(Refusal::DiskAlmostFull)
+        Answer::Refused(Refusal::DiskAlmostFull)
     } else if r.buffer_runs {
-        None
+        Answer::Clip
+    } else if r.session {
+        Answer::Marker
     } else if let Some(game) = &r.needs_admin {
-        Some(Refusal::NeedsAdmin { game: game.clone() })
+        Answer::Refused(Refusal::NeedsAdmin { game: game.clone() })
     } else {
-        Some(Refusal::NoGame)
+        Answer::Refused(Refusal::NoGame)
     }
 }
 
@@ -143,8 +159,11 @@ pub const PING_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum RequestError {
     /// No answer within the request's time; the engine may still be working on it.
     Expired,
-    /// The engine answered with an error, was not running, or ended meanwhile.
+    /// The engine answered with an error.
     Failed(String),
+    /// The engine was not running, or ended meanwhile: it refused nothing, and what
+    /// it was asked can be asked of the next one.
+    Ended(String),
 }
 
 impl RequestError {
@@ -152,7 +171,7 @@ impl RequestError {
     pub fn text(self, method: &str) -> String {
         match self {
             RequestError::Expired => format!("the engine did not answer {method} in time"),
-            RequestError::Failed(error) => error,
+            RequestError::Failed(error) | RequestError::Ended(error) => error,
         }
     }
 }

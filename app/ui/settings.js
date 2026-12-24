@@ -1,5 +1,5 @@
-// Settings (storage.location, storage.limits, app.startup, overlay.in-game,
-// alerts.sound, capture.cursor, capture.screen, quality.encoding,
+// Settings (storage.location, storage.limits, app.startup, app.animations, overlay.in-game,
+// alerts.sound, capture.cursor, capture.screen, quality.encoding, record.full-session,
 // audio.separate-tracks, the interface language): pages picked in the side panel,
 // which a search narrows down, and the first-run "start with Windows?" banner.
 // The backend saves the whole settings object, so every save sends all fields.
@@ -20,8 +20,15 @@ function showPage(page) {
   document.querySelector('.settings-pane').scrollTop = 0;
 }
 
+// The same, with Settings already on the screen: the page fades in.
+function goToPage(page) {
+  const before = settingsPage;
+  slideActive(() => document.querySelector('#view-settings .side-item.active'), () => showPage(page));
+  if (settingsPage !== before) enterContent(pages().find((p) => !p.hidden));
+}
+
 for (const button of document.querySelectorAll('#view-settings .side-item[data-page]')) {
-  button.onclick = () => showPage(button.dataset.page);
+  button.onclick = () => goToPage(button.dataset.page);
 }
 
 // Search: keeps the pages whose text (names, descriptions, buttons) has every word.
@@ -46,17 +53,19 @@ function namingPreview(pattern) {
 
 function showStorage(storage) {
   $('opt-folder').textContent = storage.folder;
-  const used = fmtSize(storage.usedBytes);
-  const parts = [settings.limitEnabled ? t('{used} used of {limit} GB', { used, limit: fmtNum(settings.limitGb) }) : t('{used} used', { used })];
+  const parts = [t('{used} used', { used: fmtSize(storage.clipsBytes + storage.sessionsBytes) })];
   if (storage.freeBytes != null) parts.push(t('{free} free on the drive', { free: fmtSize(storage.freeBytes) }));
   if (storage.pausedForDisk) parts.push(t('recording paused: disk almost full'));
   $('storage-usage').textContent = parts.join(' · ');
+  const usage = (bytes, on, limit) => (on ? t('{used} used of {limit} GB', { used: fmtSize(bytes), limit: fmtNum(limit) }) : t('{used} used', { used: fmtSize(bytes) }));
+  $('clips-usage').textContent = usage(storage.clipsBytes, settings.limitEnabled, settings.limitGb);
+  $('sessions-usage').textContent = usage(storage.sessionsBytes, settings.sessionLimitEnabled, settings.sessionLimitGb);
   const deleted = storage.deletedCount ?? 0;
   $('deleted-usage').textContent = deleted
-    ? tp(deleted, 'Deleted clips and screenshots wait here before they go for good. Now: {n} item, {size}.', 'Deleted clips and screenshots wait here before they go for good. Now: {n} items, {size}.', { size: fmtSize(storage.deletedBytes) })
-    : t('Deleted clips and screenshots wait here before they go for good. Nothing there now.');
+    ? tp(deleted, 'Deleted items wait here before they go for good. Now: {n} item, {size}.', 'Deleted items wait here before they go for good. Now: {n} items, {size}.', { size: fmtSize(storage.deletedBytes) })
+    : t('Deleted items wait here before they go for good. Nothing there now.');
   $('deleted-empty').disabled = deleted === 0;
-  window.showStorageBar?.(storage, settings.limitEnabled ? settings.limitGb : 0);
+  window.showStorageBar?.(storage, settings.limitEnabled ? settings.limitGb : 0, settings.sessionLimitEnabled ? settings.sessionLimitGb : 0);
   pausedForDisk = storage.pausedForDisk;
   showStatus();
 }
@@ -94,6 +103,15 @@ function fillVideo(s, info = engineInfo) {
   $('opt-video-preset').value = s.videoPreset;
   $('opt-video-rate').value = s.videoRate;
   $('opt-video-bitrate').value = s.videoBitrate;
+}
+
+// What Laurel records of a game (spec record.full-session). The room a session takes
+// shows in both modes, for the player to know it before choosing.
+function showRecordingMode(mode, bytesPerHour) {
+  const size = fmtSize(bytesPerHour);
+  $('recording-mode-desc').textContent = mode === 'session'
+    ? t('Each game is recorded whole, from start to finish, in one file: about {size} per hour with these video settings. The shortcut that saves clips puts a marker in it, and clips are cut from it in Laurel.', { size })
+    : t('Laurel keeps the last seconds, and a shortcut saves them. Whole session records each game from start to end, about {size} per hour with these video settings.', { size });
 }
 
 // What the clips' main track holds (D12 revised): the one Laurel, Discord and
@@ -210,14 +228,19 @@ function fill(s) {
   $('naming-preview').textContent = namingPreview(s.naming);
   $('opt-limit').checked = s.limitEnabled;
   $('opt-limit-gb').value = s.limitGb;
+  $('opt-session-limit').checked = s.sessionLimitEnabled;
+  $('opt-session-limit-gb').value = s.sessionLimitGb;
   $('opt-recycle').checked = s.recycle;
   $('opt-min-free').value = s.minFreeGb;
   $('opt-deleted-days').value = String(s.deletedDays);
+  $('opt-recording-mode').value = s.recordingMode;
+  showRecordingMode(s.recordingMode, s.sessionBytesPerHour);
   $('opt-cursor').checked = s.showCursor;
   $('opt-screen').checked = s.screenRecording;
   $('opt-screen-switch').checked = s.screenGameSwitch;
   for (const row of document.querySelectorAll('.screen-option')) dim(row, !s.screenRecording);
   $('opt-limit-gb').disabled = !s.limitEnabled;
+  $('opt-session-limit-gb').disabled = !s.sessionLimitEnabled;
   fillVideo(s);
   $('opt-audio-mix').value = s.audioMix;
   $('opt-mic').checked = s.micEnabled;
@@ -231,11 +254,14 @@ function fill(s) {
   $('opt-test-versions').checked = s.testVersions;
   $('opt-language').querySelector('option[value="system"]').textContent = t('Windows language ({language})', { language: LANGUAGE_NAMES[s.systemLanguage] ?? s.systemLanguage });
   $('opt-language').value = s.language;
+  $('opt-animations').checked = s.animations;
+  setAnimations(s.animations);
   showMix(s.audioMix);
   fillMonitors(s.screenMonitor);
   $('opt-autostart').checked = s.autostart;
   $('startup-banner').hidden = s.autostartAsked;
-  showStartupBanner(s.autostart);
+  // Answered, it leaves with what it asked.
+  if (!s.autostartAsked) showStartupBanner(s.autostart);
   showStorage(s.storage);
 }
 
@@ -280,9 +306,12 @@ async function saveSettings() {
     naming: $('opt-naming').value,
     limitEnabled: $('opt-limit').checked,
     limitGb: Number($('opt-limit-gb').value) || settings.limitGb,
+    sessionLimitEnabled: $('opt-session-limit').checked,
+    sessionLimitGb: Number($('opt-session-limit-gb').value) || settings.sessionLimitGb,
     recycle: $('opt-recycle').checked,
     minFreeGb: Number($('opt-min-free').value),
     deletedDays: Number($('opt-deleted-days').value),
+    recordingMode: $('opt-recording-mode').value,
     showCursor: $('opt-cursor').checked,
     screenRecording: $('opt-screen').checked,
     screenMonitor: $('opt-screen-monitor').value,
@@ -303,6 +332,7 @@ async function saveSettings() {
     checkUpdates: $('opt-updates').checked,
     testVersions: $('opt-test-versions').checked,
     language: $('opt-language').value,
+    animations: $('opt-animations').checked,
   };
   try {
     fill(await invoke('set_settings', { settings: next }));
@@ -323,10 +353,12 @@ async function saveSettings() {
   }
 }
 
-for (const id of ['opt-autoclip', 'opt-autoclip-sound', 'opt-steam', 'opt-steam-ultra', 'opt-steam-rare', 'opt-steam-any', 'opt-overlay', 'opt-sounds', 'opt-volume', 'opt-naming', 'opt-limit', 'opt-limit-gb', 'opt-recycle', 'opt-min-free', 'opt-deleted-days', 'opt-cursor', 'opt-screen', 'opt-screen-monitor', 'opt-screen-switch',
-  'opt-video-encoder', 'opt-video-codec', 'opt-video-preset', 'opt-video-rate', 'opt-video-bitrate', 'opt-video-height', 'opt-video-fps', 'opt-clip-secs', 'opt-audio-mix', 'opt-mic', 'opt-mic-device', 'opt-mic-noise', 'opt-updates', 'opt-test-versions', 'opt-language']) {
+for (const id of ['opt-autoclip', 'opt-autoclip-sound', 'opt-steam', 'opt-steam-ultra', 'opt-steam-rare', 'opt-steam-any', 'opt-overlay', 'opt-sounds', 'opt-volume', 'opt-naming', 'opt-limit', 'opt-limit-gb', 'opt-session-limit', 'opt-session-limit-gb', 'opt-recycle', 'opt-min-free', 'opt-deleted-days', 'opt-recording-mode', 'opt-cursor', 'opt-screen', 'opt-screen-monitor', 'opt-screen-switch',
+  'opt-video-encoder', 'opt-video-codec', 'opt-video-preset', 'opt-video-rate', 'opt-video-bitrate', 'opt-video-height', 'opt-video-fps', 'opt-clip-secs', 'opt-audio-mix', 'opt-mic', 'opt-mic-device', 'opt-mic-noise', 'opt-updates', 'opt-test-versions', 'opt-language', 'opt-animations']) {
   $(id).addEventListener('change', saveSettings);
 }
+// At once, before it is saved.
+$('opt-animations').addEventListener('change', () => setAnimations($('opt-animations').checked));
 $('opt-volume').oninput = () => { $('opt-volume-value').textContent = $('opt-volume').value; };
 $('opt-naming').oninput = () => { $('naming-preview').textContent = namingPreview($('opt-naming').value); };
 $('preview-clip').onclick = () => invoke('preview_notice', { kind: 'clip' });
@@ -390,9 +422,11 @@ async function applyFolder(moveItems) {
 // Recently deleted (library.trash): emptied for good after a confirmation.
 $('deleted-empty').onclick = () => {
   const n = settings.storage.deletedCount ?? 0;
-  $('deleted-question').textContent = `${tp(n, 'Delete the {n} item in Recently deleted for good?', 'Delete the {n} items in Recently deleted for good?')} ${goneNote()}`;
+  const { count, bytes } = settings.storage.deletedSessions;
+  $('deleted-question').textContent = `${tp(n, 'Delete the {n} item in Recently deleted for good?', 'Delete the {n} items in Recently deleted for good?')} ${goneNote({ items: n, sessions: count, size: fmtSize(bytes) }, settings.recycle)}`;
   $('deleted-confirm').hidden = false;
   $('deleted-yes').focus();
+  reveal($('deleted-confirm'));
 };
 $('deleted-no').onclick = () => { $('deleted-confirm').hidden = true; };
 $('deleted-yes').onclick = async () => {
@@ -544,9 +578,11 @@ invoke('update_info').then((info) => {
 });
 
 window.openSettings = (page) => {
-  closeViewer(false);
+  const inSettings = !$('view-settings').hidden;
+  if (!$('view-viewer').hidden) leaveViewer();
   showView('settings');
-  if (page) showPage(page);
+  if (page && inSettings) goToPage(page);
+  else if (page) showPage(page);
   loadSettings();
 };
 showPage('recording');

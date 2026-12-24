@@ -55,6 +55,8 @@ pub const OBS_BOUNDS_SCALE_INNER: i32 = 2;
 pub const OBS_ALIGN_CENTER: u32 = 0;
 
 pub const OBS_VIDEO_SUCCESS: i32 = 0;
+/// The code of an output's "stop" signal after its encoder failed (obs-defs.h).
+pub const OBS_OUTPUT_ENCODE_ERROR: i64 = -8;
 
 // graphics.h device types (gs_get_device_type)
 pub const GS_DEVICE_DIRECT3D_11: i32 = 2;
@@ -114,6 +116,19 @@ pub struct calldata_t {
     pub fixed: bool,
 }
 
+/// When a video packet's frame was rendered and encoded, on the clock of
+/// `os_gettime_ns` (obs-encoder.h).
+#[repr(C)]
+pub struct encoder_packet_time {
+    pub pts: i64,
+    /// Composition: when the frame was rendered.
+    pub cts: u64,
+    pub fer: u64,
+    pub ferc: u64,
+    pub pir: u64,
+}
+
+pub type packet_callback_t = unsafe extern "C" fn(output: *mut obs_output_t, packet: *mut c_void, time: *mut encoder_packet_time, param: *mut c_void);
 pub type signal_callback_t = unsafe extern "C" fn(data: *mut c_void, cd: *mut calldata_t);
 pub type raw_video_callback_t = unsafe extern "C" fn(param: *mut c_void, frame: *mut video_data);
 /// `va_list` is a plain pointer on x86_64 Windows, so it is passed through opaquely.
@@ -208,8 +223,12 @@ extern "C" {
     pub fn obs_output_create(id: *const c_char, name: *const c_char, settings: *mut obs_data_t, hotkey_data: *mut obs_data_t) -> *mut obs_output_t;
     pub fn obs_output_set_video_encoder(output: *mut obs_output_t, encoder: *mut obs_encoder_t);
     pub fn obs_output_set_audio_encoder(output: *mut obs_output_t, encoder: *mut obs_encoder_t, idx: usize);
+    pub fn obs_output_update(output: *mut obs_output_t, settings: *mut obs_data_t);
+    pub fn obs_output_initialize_encoders(output: *mut obs_output_t, flags: u32) -> bool;
+    pub fn obs_output_add_packet_callback(output: *mut obs_output_t, callback: packet_callback_t, param: *mut c_void);
     pub fn obs_output_start(output: *mut obs_output_t) -> bool;
     pub fn obs_output_stop(output: *mut obs_output_t);
+    pub fn obs_output_end_data_capture(output: *mut obs_output_t);
     pub fn obs_output_active(output: *const obs_output_t) -> bool;
     pub fn obs_output_get_last_error(output: *mut obs_output_t) -> *const c_char;
     pub fn obs_output_get_frames_dropped(output: *const obs_output_t) -> i32;
@@ -233,6 +252,7 @@ extern "C" {
     pub fn signal_handler_connect(handler: *mut signal_handler_t, signal: *const c_char, callback: signal_callback_t, data: *mut c_void);
     pub fn signal_handler_disconnect(handler: *mut signal_handler_t, signal: *const c_char, callback: signal_callback_t, data: *mut c_void);
     pub fn calldata_get_string(data: *const calldata_t, name: *const c_char, str: *mut *const c_char) -> bool;
+    pub fn calldata_get_data(data: *const calldata_t, name: *const c_char, out: *mut c_void, size: usize) -> bool;
     pub fn bfree(ptr: *mut c_void);
     pub fn base_set_log_handler(handler: log_handler_t, param: *mut c_void);
     pub fn obs_set_ui_task_handler(handler: obs_task_handler_t);
@@ -241,6 +261,9 @@ extern "C" {
     // raw frames (screenshots)
     pub fn obs_add_raw_video_callback(conversion: *const video_scale_info, callback: raw_video_callback_t, param: *mut c_void);
     pub fn obs_remove_raw_video_callback(callback: raw_video_callback_t, param: *mut c_void);
+
+    // time
+    pub fn os_gettime_ns() -> u64;
 
     // statistics
     pub fn obs_get_active_fps() -> f64;

@@ -1,8 +1,8 @@
 //! A37 of the stability tests: the frames the video encoder skips while the
-//! replay buffer records. The engine samples OBS's counters every few seconds
-//! (engine/src/frames.rs); for each minute of recording, the watch reports one in
-//! which the encoder skipped more than 5% of the frames, and the first minute back
-//! at 5% or less after one, and never anything outside the recording.
+//! replay buffer or a session records. The engine samples OBS's counters every few
+//! seconds (engine/src/frames.rs); for each minute of recording, the watch reports
+//! one in which the encoder skipped more than 5% of the frames, and the first minute
+//! back at 5% or less after one, and never anything outside the recording.
 
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,7 @@ impl FrameCounts {
     }
 }
 
-/// One sample while the replay buffer records: OBS's counters, and what the
+/// One sample while the replay buffer or a session records: OBS's counters, and what the
 /// recorder records and with which encoder (the description the lines give).
 #[derive(Clone, Copy, Debug)]
 pub struct Sample<'a> {
@@ -88,7 +88,7 @@ struct Begun {
 }
 
 impl SkipWatch {
-    /// The sample at `now`, or None when the replay buffer is not recording.
+    /// The sample at `now`, or None when nothing is recording.
     pub fn sample(&mut self, now: Instant, sample: Option<Sample>) -> Option<Report> {
         // Outside the recording nothing is said, and a minute that a stop cut
         // short is not reported; the next recording starts afresh.

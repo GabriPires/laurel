@@ -38,7 +38,14 @@
 //!               of the stability tests); Windows' ghost window is turned off, so
 //!               that the game's own window stays the one shown; the wait counts
 //!               toward --seconds and comes before --first-frame-after's end
+//!   --flip-on-input
+//!               each line read on the standard input turns the color into its
+//!               opposite, from the next frame on, to find in a recording the moment
+//!               the line was written (the markers of a session); it also keeps the
+//!               display on, for a recording of hours; takes no value
 
+use std::io::BufRead;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, Result, HSTRING, PCWSTR};
@@ -53,6 +60,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain1,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -74,7 +82,11 @@ struct Options {
     /// The pause releases the swap chain, and drawing again creates a new one.
     drop_swap_chain: bool,
     busy_for: Duration,
+    flip_on_input: bool,
 }
+
+/// Whether the color is turned into its opposite (--flip-on-input).
+static FLIPPED: AtomicBool = AtomicBool::new(false);
 
 /// An option's value in seconds as a Duration; Duration rejects negative, NaN and infinite seconds.
 fn duration_arg(flag: &str, value: &str) -> Duration {
@@ -92,12 +104,17 @@ fn options() -> Options {
         pause: None,
         drop_swap_chain: false,
         busy_for: Duration::ZERO,
+        flip_on_input: false,
     };
     let (mut pause_at, mut pause_for) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         if flag == "--drop-swap-chain" {
             o.drop_swap_chain = true;
+            continue;
+        }
+        if flag == "--flip-on-input" {
+            o.flip_on_input = true;
             continue;
         }
         let value = args.next().unwrap_or_else(|| panic!("{flag} needs a value"));
@@ -237,6 +254,17 @@ fn main() -> Result<()> {
     }
     println!("{} [gpu-test-game] window shown; pid {}{notes}", clock(), unsafe { GetCurrentProcessId() });
 
+    if o.flip_on_input {
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+        std::thread::spawn(|| {
+            for _ in std::io::stdin().lock().lines().map_while(std::result::Result::ok) {
+                FLIPPED.fetch_xor(true, Ordering::SeqCst);
+                println!("{} [gpu-test-game] color flipped", clock());
+            }
+        });
+    }
+
+    let opposite = [1.0 - o.color[0], 1.0 - o.color[1], 1.0 - o.color[2], 1.0];
     let run = Duration::from_secs(o.seconds);
     let busy = !o.busy_for.is_zero();
     if busy {
@@ -325,7 +353,7 @@ fn main() -> Result<()> {
                 DispatchMessageW(&msg);
             }
             context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
-            context.ClearRenderTargetView(target, &o.color);
+            context.ClearRenderTargetView(target, if FLIPPED.load(Ordering::SeqCst) { &opposite } else { &o.color });
             swapchain.Present(1, DXGI_PRESENT(0)).ok()?;
         }
         frames += 1;

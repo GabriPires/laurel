@@ -1,14 +1,16 @@
-//! Automatic clips of Steam achievements (spec autoclip.steam-achievements).
+//! Automatic clips of Steam achievements, and their markers in a session (spec
+//! autoclip.steam-achievements). The rules are laurel_app_core::achievements'.
 //!
 //! While a Steam game is recorded and the option is on, Laurel runs laurel-steam
 //! (steam/, MIT license, a separate program): it loads the Steam API library already
-//! on the PC as the game's app and reports each new unlock. An unlock is clipped
+//! on the PC as the game's app and reports each new unlock. An unlock counts
 //! when its event is on: any achievement, or one that fewer than 10% or 5% of the
 //! players have, from Valve's public global percentages (cached per game for a
-//! week). The clip is saved AUTO_CLIP_DELAY after the unlock, so it shows the moment
-//! and what follows; unlocks inside that wait go into the same clip. The helper
-//! stops when the game closes, when Laurel quits (its standard input closes), or
-//! when the option is turned off.
+//! week). While the game's session is recorded, each one is a marker in it, at the
+//! moment of the unlock. Otherwise it is clipped: the clip is saved AUTO_CLIP_DELAY
+//! after the unlock, so it shows the moment and what follows; unlocks inside that wait
+//! go into the same clip. The helper stops when the game closes, when Laurel quits
+//! (its standard input closes), or when the option is turned off.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
@@ -19,19 +21,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use laurel_app_core::achievements::{counts_as, saved_as, watched, SavedAs};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::detect::{Detector, Mode};
 use crate::log::log;
-use crate::settings::{Settings, Store};
+use crate::settings::Store;
 
 const WATCH_EVERY: Duration = Duration::from_secs(2);
 const PERCENTS_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-/// Under these shares of the players an achievement is rare or ultra rare.
-pub const RARE: f64 = 10.0;
-pub const ULTRA_RARE: f64 = 5.0;
 
 struct Helper {
     appid: u32,
@@ -70,7 +70,7 @@ pub struct Achievements {
 
 pub const AUTO_CLIP_DELAY: Duration = Duration::from_secs(15);
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
@@ -82,21 +82,6 @@ fn helper_exe() -> PathBuf {
         let bundled = exe_dir.join("laurel-steam.exe");
         if bundled.exists() { bundled } else { exe_dir.join("..").join("laurel-steam").join("laurel-steam.exe") }
     })
-}
-
-/// Which event clips an unlock: ultra rare, rare or any, by the settings and the
-/// share of players who have it (unknown shares only match "any").
-pub fn clipped_as(settings: &Settings, percent: Option<f64>) -> Option<&'static str> {
-    let under = |limit: f64| percent.is_some_and(|p| p < limit);
-    if settings.steam_ultra && under(ULTRA_RARE) {
-        Some("ultra-rare")
-    } else if settings.steam_rare && under(RARE) {
-        Some("rare")
-    } else if settings.steam_any {
-        Some("any")
-    } else {
-        None
-    }
 }
 
 impl Achievements {
@@ -129,17 +114,10 @@ impl Achievements {
 
     /// The Steam game whose achievements should be watched now, if any.
     fn wanted(&self) -> Option<(u32, String, String)> {
-        let s = self.store.get();
         let detector = self.app.state::<Arc<Detector>>();
-        if !(s.auto_clip && s.steam_achievements) || detector.mode() != Mode::Detect || !detector.enabled() || !detector.recording() {
-            return None;
-        }
-        let game = detector.current()?;
-        if game.id.source != "steam" || s.steam_excluded.iter().any(|g| g.key == game.id.key) {
-            return None;
-        }
-        let appid = game.id.key.strip_prefix("steam:")?.parse().ok()?;
-        Some((appid, game.id.key, game.id.name))
+        let game = detector.current().filter(|_| detector.mode() == Mode::Detect)?.id;
+        let appid = watched(&self.store.get(), &crate::recording_now(&self.app), Some(&game))?;
+        Some((appid, game.key, game.name))
     }
 
     fn tick(self: &Arc<Achievements>) {
@@ -188,14 +166,14 @@ impl Achievements {
         log!("steam: watching the achievements of {name} [{key}] (pid {})", child.id());
         let stdout = child.stdout.take();
         let stdin = child.stdin.take();
-        s.helper = Some(Helper { appid, key, name: name.clone(), child, stdin });
+        s.helper = Some(Helper { appid, key: key.clone(), name: name.clone(), child, stdin });
         drop(s);
         if let Some(stdout) = stdout {
             let me = self.clone();
             std::thread::spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                     match serde_json::from_str::<Value>(&line) {
-                        Ok(event) => me.on_event(appid, &name, event),
+                        Ok(event) => me.on_event(appid, &key, &name, event),
                         Err(_) => log!("steam: {line}"),
                     }
                 }
@@ -207,7 +185,7 @@ impl Achievements {
         });
     }
 
-    fn on_event(self: &Arc<Achievements>, appid: u32, game: &str, event: Value) {
+    fn on_event(self: &Arc<Achievements>, appid: u32, key: &str, game: &str, event: Value) {
         match event["event"].as_str().unwrap_or_default() {
             "ready" => {
                 let skipped = event["skipped"].as_str().map(|p| format!("; passed over {p}, which lacks the user stats functions")).unwrap_or_default();
@@ -218,31 +196,49 @@ impl Achievements {
                 self.state.lock().unwrap().ready = Some(event);
                 let _ = self.app.emit("autoclip-state", self.status());
             }
-            "unlocked" => self.on_unlock(appid, game, &event),
+            "unlocked" => self.on_unlock(appid, key, game, &event),
             "stopped" => log!("steam: helper for {game} stopped: {} passes, {} ms of CPU, {} MB", event["passes"], event["cpuMs"], event["workingSetMb"]),
             "error" => log!("steam: helper for {game}: {}", event["message"].as_str().unwrap_or_default()),
             _ => log!("steam: {event}"),
         }
     }
 
-    /// Clips an unlock when its event is on; unlocks during the wait join the
-    /// pending clip.
-    pub fn on_unlock(self: &Arc<Achievements>, appid: u32, game: &str, event: &Value) {
+    /// Marks an unlock in the session of the game `key`, or clips it, when its event is
+    /// on; unlocks during the clip's wait join the pending one.
+    pub fn on_unlock(self: &Arc<Achievements>, appid: u32, key: &str, game: &str, event: &Value) {
+        // When the helper saw it: the events before this one, or Valve's percentages,
+        // may have held it here.
+        let told_ms = event["atMs"].as_u64().unwrap_or_else(now_ms);
+        let now = Instant::now();
+        let unlocked = now.checked_sub(Duration::from_millis(now_ms().saturating_sub(told_ms))).unwrap_or(now);
+        let save_as = saved_as(&crate::recording_now(&self.app), self.app.state::<Arc<Detector>>().current().map(|g| g.id).as_ref(), key);
         let id = event["id"].as_str().unwrap_or_default().to_string();
         let percent = self.percents(appid).get(&id).copied();
-        let settings = self.store.get();
-        let tier = clipped_as(&settings, percent);
+        let tier = counts_as(&self.store.get(), percent);
         let shown = event["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&id).to_string();
         log!(
             "steam: {game}: unlocked {id} \"{shown}\" ({}): {}",
             percent.map_or("share unknown".into(), |p| format!("{p}% of players")),
-            tier.map_or("not clipped".into(), |t| format!("clipped as {t}"))
+            tier.map_or("does not count".into(), |t| match save_as {
+                SavedAs::Clip => format!("clipped as {t}"),
+                SavedAs::Marker => format!("marked in the session as {t}"),
+                SavedAs::Nothing => format!("{t}, but another game's session is recorded now"),
+            })
         );
         let Some(tier) = tier else { return };
         let achievement = json!({
             "appid": appid, "id": id, "name": shown, "description": event["description"], "percent": percent, "tier": tier,
-            "unlockedMs": event["atMs"].as_u64().unwrap_or_else(now_ms),
+            "unlockedMs": told_ms,
         });
+        match save_as {
+            SavedAs::Clip => self.clip_later(achievement),
+            SavedAs::Marker => crate::mark_achievement(&self.app, unlocked, &achievement),
+            SavedAs::Nothing => {}
+        }
+    }
+
+    /// Clips an unlock after the delay, or with the clip that waits for its own.
+    fn clip_later(self: &Arc<Achievements>, achievement: Value) {
         let mut s = self.state.lock().unwrap();
         if let Some(pending) = s.pending.as_mut().filter(|p| Instant::now() < p.due) {
             pending.achievements.push(achievement);

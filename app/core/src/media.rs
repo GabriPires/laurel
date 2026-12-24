@@ -1,6 +1,7 @@
 //! FFmpeg for the library: thumbnails for files without one (spec
 //! library.thumbnails), the frames of the trim timeline, and trims (spec edit.trim):
-//! fast without re-encoding, or exact with the video re-encoded. The library asks
+//! fast without re-encoding, or exact with the video re-encoded; and the ordinary MP4 of
+//! a session that was interrupted (spec record.full-session). The library asks
 //! for these through the [`Media`] trait; [`Ffmpeg`] is the real one, which builds
 //! FFmpeg's command lines and hands them to a function that runs the program.
 //! ffmpeg.exe is FFmpeg's own program built by tools/ffmpeg-build.py, which uses the
@@ -24,6 +25,10 @@ pub trait Media: Send + Sync {
     /// Re-encodes `start..end` seconds so the copy starts exactly there, the video
     /// at most at `max_bitrate` bits per second when given.
     fn trim_exact(&self, input: &Path, output: &Path, start: f64, end: f64, max_bitrate: Option<u64>) -> Result<(), String>;
+    /// Copies every stream of a session left in fragments to an ordinary MP4, without
+    /// re-encoding: what is in its first `end` bytes, where its last whole fragment ends
+    /// (see [`crate::mp4::fragments`]). `output` can have any name.
+    fn rewrite(&self, input: &Path, end: u64, output: &Path) -> Result<(), String>;
 }
 
 /// The real [`Media`]: FFmpeg's command lines, each given to `run`, which runs
@@ -107,6 +112,22 @@ pub fn trim_exact_args(input: &Path, output: &Path, start: f64, end: f64, max_bi
     args(parts)
 }
 
+/// The arguments that rewrite the first `end` bytes of an interrupted session as an
+/// ordinary MP4. FFmpeg reads only the whole fragments, as one cut in its header makes
+/// it refuse the file. In the copy, the times are those of a session that ends in order,
+/// so that the trims cut both at the same frames: the first frame at 0, with the decode
+/// times before it (FFmpeg takes the B-frames' delay for a late start), and the sound
+/// with the 1024 samples that the engine's AAC encoder puts before its start.
+pub fn rewrite_args(input: &Path, end: u64, output: &Path) -> Vec<OsString> {
+    let mut part = OsString::from(format!("subfile,,start,0,end,{end},,:"));
+    part.push(input);
+    let options = ["-map", "0", "-c", "copy", "-bsf:v", "setts=pts=PTS-STARTPTS:dts=DTS-STARTPTS", "-bsf:a", "setts=ts=TS-1024", "-f", "mp4"];
+    let mut parts: Vec<&OsStr> = vec!["-i".as_ref(), &part];
+    parts.extend(options.map(OsStr::new));
+    parts.push(output.as_os_str());
+    args(parts)
+}
+
 impl Ffmpeg {
     pub fn new(run: impl Fn(&[OsString]) -> Result<(), String> + Send + Sync + 'static) -> Ffmpeg {
         Ffmpeg { run: Box::new(run) }
@@ -138,6 +159,10 @@ impl Media for Ffmpeg {
 
     fn trim(&self, input: &Path, output: &Path, seek: f64, to: f64) -> Result<(), String> {
         self.run(&trim_args(input, output, seek, to))
+    }
+
+    fn rewrite(&self, input: &Path, end: u64, output: &Path) -> Result<(), String> {
+        self.run(&rewrite_args(input, end, output))
     }
 
     /// The video with NVENC, or x264 when NVENC is not available.

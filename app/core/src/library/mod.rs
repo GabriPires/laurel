@@ -1,5 +1,5 @@
-//! Clip and screenshot library (specs library.browse, library.thumbnails,
-//! edit.trim, library.trash, library.tags): the files in the capture folders,
+//! Clip, screenshot and session library (specs library.browse, library.thumbnails,
+//! edit.trim, library.trash, library.tags, library.sessions): the files in the capture folders,
 //! reconciled with the library index (a SQLite file, [`Index`]), with thumbnails
 //! for every item and the [`tags`] the user puts on them.
 //! Deleted items wait in Recently deleted, a hidden folder in the capture folder,
@@ -10,7 +10,7 @@
 mod index;
 pub mod tags;
 
-pub use index::{game_from_name, FileFacts, Index};
+pub use index::{game_from_name, FileFacts, Index, PendingSession, Space};
 
 use tags::{CustomTag, TagError, TagState};
 
@@ -54,13 +54,29 @@ pub fn native_path(path: &str) -> String {
     if MAIN_SEPARATOR == '\\' { path.replace('/', "\\") } else { path.to_string() }
 }
 
-/// Recently deleted, next to Clips and Screenshots: moving a file there is a rename.
+/// The folders the library's files are in, by kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dirs {
+    pub clips: PathBuf,
+    pub shots: PathBuf,
+    /// Whole sessions of the games (spec library.sessions).
+    pub sessions: PathBuf,
+}
+
+impl Dirs {
+    /// Those in the capture folder.
+    pub fn of(folder: &Path) -> Dirs {
+        Dirs { clips: folder.join("Clips"), shots: folder.join("Screenshots"), sessions: folder.join("Sessions") }
+    }
+}
+
+/// Recently deleted, next to the folders above: moving a file there is a rename.
 const TRASH: &str = ".deleted";
 
 pub struct Library {
     index: Mutex<Index>,
-    /// Clips and screenshots folders; they change with the capture folder.
-    dirs: Mutex<(PathBuf, PathBuf)>,
+    /// They change with the capture folder.
+    dirs: Mutex<Dirs>,
     thumbs_dir: PathBuf,
     media: Option<Box<dyn Media>>,
     desktop: Box<dyn Desktop>,
@@ -122,24 +138,29 @@ fn free_name(dir: &Path, file: &Path) -> Result<PathBuf, String> {
 }
 
 impl Library {
-    /// The library of the capture folder's clips and screenshots, with its index and
-    /// thumbnails in `work_dir`; without FFmpeg, no thumbnails are made and nothing
-    /// can be trimmed.
-    pub fn open(work_dir: &Path, clips_dir: PathBuf, shots_dir: PathBuf, media: Option<Box<dyn Media>>, desktop: Box<dyn Desktop>) -> Result<Library, String> {
+    /// The library of the files in `dirs`, with its index and thumbnails in
+    /// `work_dir`; without FFmpeg, no thumbnails are made and nothing can be trimmed.
+    pub fn open(work_dir: &Path, dirs: Dirs, media: Option<Box<dyn Media>>, desktop: Box<dyn Desktop>) -> Result<Library, String> {
         let index = Index::open(&work_dir.join("library.sqlite"))?;
         let thumbs_dir = work_dir.join("thumbnails");
         std::fs::create_dir_all(&thumbs_dir).map_err(|e| e.to_string())?;
-        Ok(Library { index: Mutex::new(index), dirs: Mutex::new((clips_dir, shots_dir)), thumbs_dir, media, desktop, reading: Mutex::new(vec![]) })
+        Ok(Library { index: Mutex::new(index), dirs: Mutex::new(dirs), thumbs_dir, media, desktop, reading: Mutex::new(vec![]) })
     }
 
     fn index(&self) -> MutexGuard<'_, Index> {
         self.index.lock().unwrap()
     }
 
-    /// Clips, screenshots and thumbnails folders.
-    pub fn dirs(&self) -> [PathBuf; 3] {
-        let (clips, shots) = self.dirs.lock().unwrap().clone();
-        [clips, shots, self.thumbs_dir.clone()]
+    /// The folders the interface shows files from: clips, screenshots, sessions and
+    /// thumbnails.
+    pub fn served_dirs(&self) -> [PathBuf; 4] {
+        let Dirs { clips, shots, sessions } = self.dirs();
+        [clips, shots, sessions, self.thumbs_dir.clone()]
+    }
+
+    /// The folders of its files.
+    pub fn dirs(&self) -> Dirs {
+        self.dirs.lock().unwrap().clone()
     }
 
     pub fn thumbs_dir(&self) -> &Path {
@@ -148,7 +169,7 @@ impl Library {
 
     /// The Recently deleted folder, in the capture folder.
     pub fn trash_dir(&self) -> PathBuf {
-        let clips = self.dirs.lock().unwrap().0.clone();
+        let clips = self.dirs().clips;
         clips.parent().map_or_else(|| clips.join(TRASH), |folder| folder.join(TRASH))
     }
 
@@ -161,23 +182,86 @@ impl Library {
     }
 
     /// Points the library at a new capture folder; call `scan` afterwards.
-    pub fn set_dirs(&self, clips_dir: PathBuf, shots_dir: PathBuf) {
-        *self.dirs.lock().unwrap() = (clips_dir, shots_dir);
+    pub fn set_dirs(&self, dirs: Dirs) {
+        *self.dirs.lock().unwrap() = dirs;
     }
 
-    /// Total size of the indexed files, which all live in the capture folder.
-    pub fn total_size(&self) -> u64 {
-        self.index().total_size()
+    /// Total size of the items of `space`, which its size limit counts.
+    pub fn total_size(&self, space: Space) -> u64 {
+        self.index().total_size(space)
     }
 
-    /// The next item the size limit removes (spec storage.limits): the one deleted
-    /// first, else the oldest item not marked to keep.
-    pub fn oldest_removable(&self) -> Option<String> {
-        self.index().oldest_removable()
+    /// The items of `space` that its size limit can remove, in order ([`Index::removable`]).
+    pub fn removable(&self, space: Space) -> Vec<String> {
+        self.index().removable(space)
     }
 
-    pub fn remove(&self, path: &str) {
-        let _ = self.index().remove(path);
+    /// The session that ended last ([`Index::last_session`]).
+    pub fn last_session(&self) -> Option<String> {
+        self.index().last_session()
+    }
+
+    /// Drops all that the index has of the file `path`, which is gone (see
+    /// [`Index::forget`]).
+    pub fn forget(&self, path: &str) {
+        let _ = self.index().forget(&native_path(path));
+    }
+
+    /// A session of `game` begins in the file `path`, and the library waits for it
+    /// ([`Index::begin_session`]): it is on the disk when this returns.
+    pub fn begin_session(&self, path: &str, game: &str) -> Result<(), String> {
+        self.index().begin_session(&native_path(path), game)
+    }
+
+    /// The library does not wait for the session that began in the file `path` any more:
+    /// it is there, or its file is gone.
+    pub fn settle_session(&self, path: &str) {
+        if let Err(e) = self.index().settle_session(&native_path(path)) {
+            self.desktop.log(&format!("library: the session in {path} is still waited for: {e}"));
+        }
+    }
+
+    /// The sessions the library waits for, in the order they began.
+    pub fn pending_sessions(&self) -> Vec<PendingSession> {
+        let pending = self.index().pending_sessions();
+        pending.unwrap_or_else(|e| {
+            self.desktop.log(&format!("library: the sessions that did not end cannot be read: {e}"));
+            vec![]
+        })
+    }
+
+    /// Puts a marker in the session in the file `path`, `at_ms` from its start (spec
+    /// clip.bookmarks); it is on the disk when this returns ([`Index::add_marker`]).
+    pub fn add_marker(&self, path: &str, at_ms: u64, achievement: Option<&Value>) -> Result<u64, String> {
+        self.index().add_marker(&native_path(path), at_ms, achievement)
+    }
+
+    /// Puts a marker at `at_ms` in a session of the library, or takes off the one there
+    /// (spec library.sessions), and returns the item ([`Index::set_marker`]).
+    pub fn set_marker(&self, path: &str, at_ms: u64, achievement: Option<&Value>, on: bool) -> Result<Value, String> {
+        self.index().set_marker(&native_path(path), at_ms, achievement, on)
+    }
+
+    /// The file of a session the library waits for is about to go from `from` to `to`
+    /// ([`Index::session_moves`]).
+    pub fn session_moves(&self, from: &str, to: &str) -> Result<(), String> {
+        self.index().session_moves(&native_path(from), &native_path(to))
+    }
+
+    /// It went there ([`Index::session_moved`]).
+    pub fn session_moved(&self, from: &str, to: &str) -> Result<(), String> {
+        self.index().session_moved(&native_path(from), &native_path(to))
+    }
+
+    /// The video of a session not yet in the library ends at `end_ms`, before some of its
+    /// markers ([`Index::end_markers_at`]).
+    pub fn end_markers_at(&self, path: &str, end_ms: u64) -> Result<(), String> {
+        self.index().end_markers_at(&native_path(path), end_ms)
+    }
+
+    /// Where the markers of the session in the file `path` are, in milliseconds.
+    pub fn markers(&self, path: &str) -> Result<Vec<u64>, String> {
+        self.index().markers(&native_path(path))
     }
 
     /// Removes a file's cached timeline frames, named "<stem>-<size>-<modified>".
@@ -200,7 +284,7 @@ impl Library {
     pub fn delete(&self, path: &str) -> Result<Value, String> {
         let path = native_path(path);
         self.get(&path)?.filter(|i| i["deletedMs"].is_null()).ok_or("item not found")?;
-        if self.reading.lock().unwrap().contains(&path.to_lowercase()) {
+        if self.is_reading(&path) {
             return Err(self.desktop.text(Text::BeingTrimmed));
         }
         let file = Path::new(&path);
@@ -229,15 +313,21 @@ impl Library {
     }
 
     /// Removes an item for good, with its thumbnail and timeline frames: the file
-    /// goes to the Windows Recycle Bin when `recycle`, else it is deleted.
+    /// goes to the Windows Recycle Bin when `recycle`, else it is deleted. A session is
+    /// always deleted: in the Recycle Bin, its hours would still take the disk (spec
+    /// storage.limits). An item being read for a trim stays.
     pub fn purge(&self, path: &str, recycle: bool) -> Result<(), String> {
         let path = native_path(path);
+        if self.is_reading(&path) {
+            return Err(self.desktop.text(Text::BeingTrimmed));
+        }
         let item = self.get(&path)?;
+        let recycle = recycle && item.as_ref().is_none_or(|i| i["kind"] != "session");
         let file = Path::new(&path);
         if file.exists() {
             self.desktop.remove(file, recycle)?;
         }
-        self.remove(&path);
+        self.forget(&path);
         if let Some(thumb) = item.as_ref().and_then(|i| i["thumbnail"].as_str()) {
             let _ = std::fs::remove_file(thumb);
         }
@@ -260,9 +350,9 @@ impl Library {
             .collect()
     }
 
-    /// How many items wait in Recently deleted, and their size in bytes.
-    pub fn deleted_size(&self) -> (u64, u64) {
-        self.index().deleted_size()
+    /// How many items of `space` wait in Recently deleted, and their size in bytes.
+    pub fn deleted_size(&self, space: Space) -> (u64, u64) {
+        self.index().deleted_size(space)
     }
 
     /// Moves an entry to a new path, and its original place too when given (a
@@ -307,10 +397,10 @@ impl Library {
     fn thumbnail_for(&self, path: &Path, kind: &str, duration_ms: i64) -> Option<String> {
         let stem = path.file_stem()?.to_string_lossy().into_owned();
         // The engine writes "<clip stem>.png" when it saves a clip.
-        let thumb = self.thumbs_dir.join(if kind == "clip" { format!("{stem}.png") } else { format!("{stem}.screenshot.png") });
+        let thumb = self.thumbs_dir.join(if kind == "clip" { format!("{stem}.png") } else { format!("{stem}.{kind}.png") });
         if !thumb.exists() {
             let ffmpeg = self.media.as_ref()?;
-            let at = if kind == "clip" { duration_ms as f64 / 2000.0 } else { 0.0 };
+            let at = duration_ms as f64 / 2000.0; // a screenshot has no duration
             if let Err(e) = ffmpeg.thumbnail(path, &thumb, at) {
                 self.desktop.log(&format!("thumbnail for {} failed: {e}", path.display()));
                 return None;
@@ -325,12 +415,23 @@ impl Library {
         self.index().add(&file, game.as_deref())
     }
 
+    /// Whether a file in Recently deleted without an entry (a capture folder that was
+    /// not the current one for a while) is a session's: only a session has markers.
+    fn has_markers(&self, path: &Path) -> bool {
+        self.index().markers(&path.to_string_lossy()).is_ok_and(|markers| !markers.is_empty())
+    }
+
     /// What the index records of a file: its kind, date, size, video or image
     /// size, and its thumbnail, made when missing.
     fn measure(&self, path: &str) -> FileFacts {
         let path = PathBuf::from(native_path(path));
-        let kind = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) { "clip" } else { "screenshot" };
-        let (duration_ms, width, height, fps, audio_tracks) = if kind == "clip" {
+        let video = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+        let kind = match video {
+            true if path.parent() == Some(&self.dirs().sessions) || self.has_markers(&path) => "session",
+            true => "clip",
+            false => "screenshot",
+        };
+        let (duration_ms, width, height, fps, audio_tracks) = if video {
             let info = mp4::probe(&path).unwrap_or_default();
             (info.duration_ms as i64, info.width, info.height, info.fps, info.audio_tracks)
         } else {
@@ -363,9 +464,12 @@ impl Library {
 
     /// Reconciles the index with the folders: new files are added, removed files
     /// leave the index, and missing thumbnails are regenerated. A file found in
-    /// Recently deleted without an entry (a rebuilt index) counts as deleted now.
+    /// Recently deleted without an entry (a rebuilt index) counts as deleted now, and
+    /// a session whose file is not complete is left out: it is being recorded, or its
+    /// engine died. One that the library waits for is left to what puts it there, which
+    /// knows its game and whether it is to be discarded.
     pub fn scan(&self) -> Result<(usize, usize), String> {
-        let (clips_dir, shots_dir) = self.dirs.lock().unwrap().clone();
+        let Dirs { clips: clips_dir, shots: shots_dir, sessions: sessions_dir } = self.dirs();
         let media_in = |dir: &Path, exts: &[&str]| -> Vec<String> {
             let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
             entries
@@ -377,16 +481,23 @@ impl Library {
         };
         let mut on_disk = media_in(&clips_dir, &["mp4"]);
         on_disk.extend(media_in(&shots_dir, &["png", "jpg"]));
+        let known = self.index().entries()?;
+        // Those that get to the library during the scan are on the disk too.
+        let pending: Vec<String> = self.pending_sessions().into_iter().flat_map(|session| session.moved_to.into_iter().chain([session.path])).collect();
+        on_disk.extend(media_in(&sessions_dir, &["mp4"]).into_iter().filter(|path| pending.contains(path) || known.iter().any(|(k, _)| k == path) || mp4::probe(Path::new(path)).is_ok()));
         let in_trash = media_in(&self.trash_dir(), &["mp4", "png", "jpg"]);
         // Entries whose file is gone, or that are not in the capture folder any more.
         let found: Vec<String> = on_disk.iter().chain(&in_trash).cloned().collect();
         let removed = self.index().remove_missing(&found)?;
         let indexed = self.index().entries()?;
         for path in in_trash.iter().filter(|p| !indexed.iter().any(|(i, _)| i == *p)) {
-            self.add(path, None)?;
-            let file = Path::new(path);
-            let home = if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) { &clips_dir } else { &shots_dir };
-            let original = home.join(file.file_name().unwrap_or_default()).to_string_lossy().into_owned();
+            let item = self.add(path, None)?;
+            let home = match item["kind"].as_str() {
+                Some("session") => &sessions_dir,
+                Some("clip") => &clips_dir,
+                _ => &shots_dir,
+            };
+            let original = home.join(Path::new(path).file_name().unwrap_or_default()).to_string_lossy().into_owned();
             self.index().mark_found_deleted(path, &original, now_ms())?;
         }
         // Items indexed without a game get the one in their file name.
@@ -394,6 +505,7 @@ impl Library {
         let mut added = 0;
         for path in &on_disk {
             match indexed.iter().find(|(p, _)| p == path) {
+                None if pending.contains(path) => {}
                 None => {
                     self.add(path, None)?;
                     added += 1;
@@ -443,8 +555,15 @@ impl Library {
         self.index().games(kind)
     }
 
-    /// Saves `start..end` seconds of a clip as a new clip next to it, keeping the
-    /// original (spec edit.trim), and indexes it with the same game and tags: fast
+    /// Copies the first `end` bytes of an interrupted session to an ordinary MP4
+    /// ([`Media::rewrite`]).
+    pub fn rewrite(&self, input: &Path, end: u64, output: &Path) -> Result<(), String> {
+        self.media.as_ref().ok_or("ffmpeg.exe was not found")?.rewrite(input, end, output)
+    }
+
+    /// Saves `start..end` seconds of a clip as a new clip next to it, or of a session
+    /// (spec library.sessions) as a clip among the clips, keeping the original (spec
+    /// edit.trim), and indexes it with the same game and tags: fast
     /// (stream copy from the keyframe at or before `start`) or exact (re-encoded).
     pub fn trim(&self, path: &str, start: f64, end: f64, exact: bool) -> Result<Value, String> {
         let ffmpeg = self.media.as_ref().ok_or("ffmpeg.exe was not found")?;
@@ -453,8 +572,13 @@ impl Library {
         }
         let source = PathBuf::from(native_path(path));
         let stem = source.file_stem().ok_or("bad clip path")?.to_string_lossy().into_owned();
-        let dir = source.parent().ok_or("bad clip path")?;
-        let out = trim_path(dir, &stem);
+        let mut dir = source.parent().ok_or("bad clip path")?.to_path_buf();
+        let Dirs { clips, sessions, .. } = self.dirs();
+        if dir == sessions {
+            dir = clips;
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let out = trim_path(&dir, &stem);
         let _reading = self.reading(&source);
         if exact {
             let bitrate = mp4::probe(&source).map(|info| info.video_bitrate).ok();
@@ -532,8 +656,7 @@ impl Library {
         let ffmpeg = self.media.as_ref().ok_or("ffmpeg.exe was not found")?;
         let source = PathBuf::from(native_path(path));
         let duration = mp4::probe(&source)?.duration_ms as f64 / 1000.0;
-        let key = format!("{}-{}-{}", source.file_stem().unwrap_or_default().to_string_lossy(), file_size(&source), modified_ms(&source));
-        let dir = self.thumbs_dir.join("timeline").join(key);
+        let dir = self.timeline_dir(&source);
         let frames: Vec<(f64, PathBuf)> = (0..count).map(|i| ((i as f64 + 0.5) * duration / count as f64, dir.join(format!("{i:02}.jpg")))).collect();
         if !frames.iter().all(|(_, p)| p.exists()) {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -542,7 +665,36 @@ impl Library {
         }
         Ok(frames.into_iter().map(|(_, p)| p).collect())
     }
+
+    /// A small picture of the session `path` at `at` seconds (spec library.sessions), for
+    /// its trim bar, which shows a few minutes at a time, and its list of markers; kept
+    /// with the timeline frames. The session can be deleted meanwhile, unlike a clip
+    /// whose timeline is made: a picture takes a fraction of a second, which a delete
+    /// waits for ([`storage::rename_when_free`]).
+    pub fn still(&self, path: &str, at: f64) -> Result<PathBuf, String> {
+        let ffmpeg = self.media.as_ref().ok_or("ffmpeg.exe was not found")?;
+        let source = PathBuf::from(native_path(path));
+        let duration = self.get(&source.to_string_lossy())?.and_then(|item| item["durationMs"].as_f64()).ok_or("item not found")? / 1000.0;
+        let at = at.min(duration - LAST_STILL).max(0.0);
+        let dir = self.timeline_dir(&source);
+        let still = dir.join(format!("at-{:.0}.jpg", at * 1000.0));
+        if !still.exists() {
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            ffmpeg.frames(&source, &[(at, still.clone())], 192)?;
+        }
+        Ok(still)
+    }
+
+    /// Where the small pictures of a video are kept, by its name, size and date.
+    fn timeline_dir(&self, source: &Path) -> PathBuf {
+        let key = format!("{}-{}-{}", source.file_stem().unwrap_or_default().to_string_lossy(), file_size(source), modified_ms(source));
+        self.thumbs_dir.join("timeline").join(key)
+    }
 }
+
+/// How long before the end of a session its last picture is, in seconds: FFmpeg gives none
+/// past the last frame, and the sound can last a little longer than the video.
+const LAST_STILL: f64 = 0.25;
 
 /// `<stem> (trim).mp4`, or `(trim 2)` and up when taken; a trim of a trim keeps
 /// one "(trim N)" instead of piling them up.

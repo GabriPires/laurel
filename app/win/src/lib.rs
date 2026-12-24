@@ -142,6 +142,9 @@ extern "system" {
     fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> isize;
     fn SetEvent(event: isize) -> i32;
     fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
+    fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> isize;
+    fn SetInformationJobObject(job: isize, class: u32, info: *const c_void, length: u32) -> i32;
+    fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -1397,17 +1400,55 @@ pub fn simulate_session_end(ask: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// JOBOBJECT_EXTENDED_LIMIT_INFORMATION, of which only the flags are used.
+#[repr(C)]
+#[derive(Default)]
+struct JobLimits {
+    process_time: i64,
+    job_time: i64,
+    flags: u32,
+    working_set: [usize; 2],
+    active_processes: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+    io_counters: [u64; 6],
+    memory: [usize; 4],
+}
+
+/// Has Windows end `child` when this process ends, whatever ends it: the only handle of
+/// the job that holds it closes with the process.
+fn end_with_this_process(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    const EXTENDED_LIMITS: u32 = 9;
+    const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    static JOB: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        let limits = JobLimits { flags: KILL_ON_JOB_CLOSE, ..Default::default() };
+        SetInformationJobObject(job, EXTENDED_LIMITS, (&raw const limits).cast(), size_of::<JobLimits>() as u32);
+        job
+    });
+    unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as isize) };
+}
+
 /// Runs FFmpeg's program (`program`, the runtime's ffmpeg.exe) with `args`, without
 /// a console window: the function behind laurel_app_core::media::Ffmpeg. Ok when it
-/// ends well, else its error output.
+/// ends well, else its error output. It ends with Laurel, also when that is killed.
 pub fn run_ffmpeg(program: &std::path::Path, args: &[std::ffi::OsString]) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new(program)
+    let child = std::process::Command::new(program)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("could not run ffmpeg: {e}"))?;
+    end_with_this_process(&child);
+    let out = child.wait_with_output().map_err(|e| format!("could not run ffmpeg: {e}"))?;
     if out.status.success() {
         Ok(())
     } else {

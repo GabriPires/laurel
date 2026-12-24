@@ -10,12 +10,13 @@ let engineInfo = null;
 
 const ICONS = {
   clip: '<path d="M5 12l4 4 10-10"/>',
+  marker: '<path d="M6 21V4M6 5h12l-3 4 3 4H6"/>',
   shot: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
   bad: '<path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9L2.6 17a2 2 0 001.7 3h15.4a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z"/>',
   info: '<circle cx="12" cy="12" r="8"/><path d="M12 11v5M12 8h.01"/>',
 };
 
-// kind: clip | shot | bad | info (wiki/projeto/guia-de-estilo.md: violet for saved clips)
+// kind: clip | marker | shot | bad | info (wiki/projeto/guia-de-estilo.md: violet for saved clips)
 function activity(text, kind = 'info') {
   const list = $('activity');
   list.querySelector('.empty')?.remove();
@@ -68,15 +69,32 @@ function gameName(game) {
   return title || (game.exe ?? '').replace(/\.exe$/i, '') || null;
 }
 
-// Views: library (home), viewer (opened from the library), settings.
+// Views: library (home), viewer (opened from the library), settings. One fades into
+// another; one that comes back while it was fading away shows from where it was.
 function showView(view) {
+  const from = ['library', 'viewer', 'settings'].find((name) => !$(`view-${name}`).hidden);
+  if (from === view) return;
   const rail = view === 'viewer' ? 'library' : view;
-  for (const button of document.querySelectorAll('.rail-btn[data-view]')) {
-    const active = button.dataset.view === rail;
-    button.classList.toggle('active', active);
-    if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
+  slideActive(() => document.querySelector('.rail-btn.active'), () => {
+    for (const button of document.querySelectorAll('.rail-btn[data-view]')) {
+      const active = button.dataset.view === rail;
+      button.classList.toggle('active', active);
+      if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
+    }
+  });
+  const [leaving, entering] = [$(`view-${from}`), $(`view-${view}`)];
+  const left = Number(getComputedStyle(entering).opacity);
+  const itemMoves = from !== 'settings' && view !== 'settings';
+  document.querySelector('.content').classList.toggle('item-moves', itemMoves);
+  if (!itemMoves) endFlight();
+  leaving.hidden = true;
+  entering.hidden = false;
+  if (left > 0) {
+    // The two change places: the one below is whole again, seen through the one above.
+    for (const movement of entering.getAnimations()) movement.finish();
+    animate(leaving, [{ opacity: 1 - left }, { opacity: 0 }], 'screen');
   }
-  for (const name of ['library', 'viewer', 'settings']) $(`view-${name}`).hidden = name !== view;
+  if (view === 'library') cardsShown();
 }
 
 for (const button of document.querySelectorAll('.rail-btn[data-view]')) {
@@ -119,14 +137,19 @@ function showStatus() {
     else if (pausedForDisk) [state, text] = ['paused', t('Paused: disk almost full')];
     else if (gameState.needsAdmin) [state, text] = ['admin', t('{game} needs administrator', { game: gameState.game?.name ?? t('The game') })];
     else if (gameState.capture === 'screen') text = t('Recording the screen');
+    else if (gameState.session) text = t('Recording the session: {game}', { game: gameState.game.name });
     else if (gameState.game) text = t('Recording {game}', { game: gameState.game.name });
     else if (gameState.mode === 'detect') [state, text] = ['waiting', t('Waiting for a game')];
     else text = t('Recording|status');
   }
   chip.className = `status ${state}`;
   chip.textContent = text;
-  const canSave = engineState.state === 'ready' && gameState.recording;
-  for (const id of ['save-clip', 'screenshot']) $(id).disabled = !canSave;
+  const live = engineState.state === 'ready' && gameState.recording;
+  // A session has no last seconds to save: the button puts a marker in it (spec
+  // clip.bookmarks).
+  $('save-clip-text').textContent = live && gameState.session ? t('Add marker') : t('Save clip');
+  $('save-clip').disabled = !live;
+  $('screenshot').disabled = !live;
 }
 
 // The status chip opens the details: Settings → Advanced.
@@ -257,10 +280,25 @@ listen('engine-state', (e) => {
   const { state, message } = e.payload;
   if (state !== 'ready' && message) activity(ENGINE_NEWS[state]?.(message) ?? `${state}: ${message}`, state === 'failed' ? 'bad' : 'info');
 });
-listen('clip-saved', (e) => activity(t('Clip saved in {ms} ms: {file}', { ms: e.payload.saveMs, file: fileName(e.payload.path) }), 'clip'));
-listen('screenshot-saved', (e) => activity(t('Screenshot saved: {file}', { file: fileName(e.payload.path) }), 'shot'));
+// The button of what the player saved, with it or with the hotkey, glows once. An
+// achievement's clip or marker is Laurel's own.
+listen('clip-saved', (e) => {
+  activity(t('Clip saved in {ms} ms: {file}', { ms: e.payload.saveMs, file: fileName(e.payload.path) }), 'clip');
+  if (!e.payload.automatic) glow($('save-clip'), 'accent');
+});
+listen('marker-added', (e) => {
+  activity(t('Marker added at {time}: {file}', { time: fmtDuration(e.payload.atMs), file: fileName(e.payload.path) }), 'marker');
+  if (!e.payload.automatic) glow($('save-clip'), 'primary');
+});
+listen('screenshot-saved', (e) => {
+  activity(t('Screenshot saved: {file}', { file: fileName(e.payload.path) }), 'shot');
+  glow($('screenshot'), 'primary');
+});
 listen('action-failed', (e) => {
-  const what = e.payload.action === 'saveClip' ? t('Clip not saved: {message}', e.payload) : t('Screenshot not saved: {message}', e.payload);
+  const what = {
+    saveClip: t('Clip not saved: {message}', e.payload),
+    addMarker: t('Marker not added: {message}', e.payload),
+  }[e.payload.action] ?? t('Screenshot not saved: {message}', e.payload);
   activity(what, 'bad');
 });
 listen('storage-state', (e) => { pausedForDisk = e.payload.pausedForDisk; showStatus(); });
@@ -295,5 +333,5 @@ window.addEventListener('DOMContentLoaded', async () => {
   view = view ?? (await invoke('start_view')) ?? 'library';
   const [name, page] = view.split(':');
   if (name === 'settings') window.openSettings?.(page);
-  else window.openLibrary?.({ clips: 'clip', screenshots: 'screenshot' }[name] ?? 'all');
+  else window.openLibrary?.({ clips: 'clip', sessions: 'session', screenshots: 'screenshot' }[name] ?? 'all');
 });

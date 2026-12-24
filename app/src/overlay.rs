@@ -27,6 +27,10 @@ pub enum Kind {
     Clip,
     /// A clip Laurel saved by itself (an achievement).
     AutoClip,
+    /// A marker put in the session being recorded.
+    Marker,
+    /// A marker Laurel put there by itself (an achievement).
+    AutoMarker,
     Screenshot,
     Info,
     Error,
@@ -37,6 +41,8 @@ impl Kind {
         match self {
             Kind::Clip => "clip",
             Kind::AutoClip => "auto-clip",
+            Kind::Marker => "marker",
+            Kind::AutoMarker => "auto-marker",
             Kind::Screenshot => "screenshot",
             Kind::Info => "info",
             Kind::Error => "error",
@@ -47,6 +53,7 @@ impl Kind {
         match self {
             Kind::Clip => Some(Alert::Clip),
             Kind::AutoClip => Some(Alert::AutoClip),
+            Kind::Marker | Kind::AutoMarker => Some(Alert::Marker),
             Kind::Screenshot => Some(Alert::Screenshot),
             Kind::Error => Some(Alert::Error),
             Kind::Info => None,
@@ -55,10 +62,10 @@ impl Kind {
 
     /// How long a notice stays; the window hides `EXIT` after the last one. While
     /// the window is visible the game leaves independent flip (measured on
-    /// 2026-10-26), so clip and screenshot notices keep it 1.5 s in all.
+    /// 2026-10-26), so clip, marker and screenshot notices keep it 1.5 s in all.
     fn hold(self) -> Duration {
         Duration::from_millis(match self {
-            Kind::Clip | Kind::AutoClip | Kind::Screenshot => 1300,
+            Kind::Clip | Kind::AutoClip | Kind::Marker | Kind::AutoMarker | Kind::Screenshot => 1300,
             Kind::Info => 4000,
             Kind::Error => 6000,
         })
@@ -151,7 +158,8 @@ impl Notifier {
     /// administrator, the disk is almost full, the engine failed): shown over the
     /// game even with notices over games turned off, which would leave only a
     /// sound (A15 of the stability tests). The game leaves independent flip while
-    /// it shows, but nothing is being recorded then.
+    /// it shows, but nothing is being recorded then. Also for a session that was
+    /// interrupted, and for one that did not get to the library (told with no game open).
     pub fn notify_critical(&self, title: &str, detail: &str) {
         self.show(Kind::Error, title, detail, true);
     }
@@ -165,7 +173,7 @@ impl Notifier {
 
     fn show(&self, kind: Kind, title: &str, detail: &str, critical: bool) {
         let settings = self.settings();
-        let sound = settings.sounds && settings.volume > 0 && (kind != Kind::AutoClip || settings.auto_clip_sound);
+        let sound = settings.sounds && settings.volume > 0 && (!matches!(kind, Kind::AutoClip | Kind::AutoMarker) || settings.auto_clip_sound);
         if let (true, Some(alert)) = (sound, kind.alert()) {
             let mut sounds = self.0.sounds.lock().unwrap();
             if sounds.0 != settings.volume {
@@ -182,7 +190,9 @@ impl Notifier {
             log!("{what} shown: {title}");
         }
         let id = self.0.next_id.fetch_add(1, Ordering::SeqCst);
-        let _ = self.0.app.emit_to("overlay", "notice", json!({ "id": id, "kind": kind.name(), "title": title, "detail": detail, "holdMs": kind.hold().as_millis() as u64 }));
+        // Spec app.animations: each notice says whether it moves, as the setting is now.
+        let notice = json!({ "id": id, "kind": kind.name(), "title": title, "detail": detail, "holdMs": kind.hold().as_millis() as u64, "animations": settings.animations });
+        let _ = self.0.app.emit_to("overlay", "notice", notice);
         let _ = self.0.app.run_on_main_thread(move || {
             let (anchor, scale) = win::foreground_anchor();
             let (w, h, m) = ((WIDTH * scale) as i32, (HEIGHT * scale) as i32, (MARGIN * scale) as i32);

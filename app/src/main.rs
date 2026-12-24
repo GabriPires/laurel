@@ -19,6 +19,7 @@ mod library;
 mod log;
 mod media;
 mod overlay;
+mod sessions;
 mod share;
 mod sound;
 mod steam;
@@ -43,11 +44,13 @@ use tauri::{AppHandle, Emitter, Listener, Manager, RunEvent, WindowEvent};
 use detect::{Detector, Mode};
 use engine::{Engine, EngineConfig};
 use hotkeys::{Combo, Hotkeys};
-use laurel_app_core::clip::{self, Admission, ClipCooldown, ClipOutcome, Refusal, RequestError, Source as ClipSource, CLIP_TIMEOUT, PING_TIMEOUT};
+use laurel_app_core::clip::{self, Admission, Answer, ClipCooldown, ClipOutcome, Refusal, RequestError, Source as ClipSource, CLIP_TIMEOUT, PING_TIMEOUT};
+use laurel_app_core::sessions::{clock, put_marker, Marker, NotMarked};
 use i18n::t;
-use library::Library;
+use library::{Dirs, Library};
 use log::log;
 use overlay::{Kind, Notifier};
+use sessions::{EngineEvents, SessionRecovery};
 use settings::{CustomGame, IgnoredGame, Settings, Store};
 use storage::Storage;
 
@@ -57,7 +60,8 @@ const DISK_CHECK: Duration = Duration::from_secs(15);
 /// Name of the value under the Run key (spec app.startup).
 const AUTOSTART_NAME: &str = "Laurel";
 
-/// The tray menu items, relabeled when the hotkeys or the language change.
+/// The tray menu items, relabeled when the hotkeys or the language change, and when a
+/// session starts or ends.
 struct TrayItems {
     open: MenuItem<Wry>,
     toggle: CheckMenuItem<Wry>,
@@ -122,13 +126,19 @@ fn announce_replaced_hotkeys(app: &AppHandle) {
     }
 }
 
+/// What the user's clip request does now, as the tray item and its hotkey say it.
+fn clip_item_text(app: &AppHandle, settings: &Settings) -> String {
+    let text = if clip_answer(app) == Answer::Marker { t!("Add marker") } else { t!("Save clip") };
+    format!("{text}{}", hotkey_suffix(settings, "clip"))
+}
+
 fn update_tray(app: &AppHandle) {
     if let Some(items) = app.try_state::<TrayItems>() {
         let settings = app.state::<Arc<Store>>().get();
         let _ = items.open.set_text(t!("Open Laurel"));
         let _ = items.toggle.set_text(format!("{}{}", t!("Recording"), hotkey_suffix(&settings, "toggle")));
         let _ = items.toggle.set_checked(settings.recording_enabled);
-        let _ = items.clip.set_text(format!("{}{}", t!("Save clip"), hotkey_suffix(&settings, "clip")));
+        let _ = items.clip.set_text(clip_item_text(app, &settings));
         let _ = items.shot.set_text(format!("{}{}", t!("Screenshot"), hotkey_suffix(&settings, "screenshot")));
         let _ = items.quit.set_text(t!("Quit"));
     }
@@ -217,7 +227,7 @@ fn engine_config(work_dir: PathBuf, storage: Arc<Storage>, detector: Arc<Detecto
     let exe = engine_exe();
     let (w, h) = win::primary_monitor_size();
     let options = move || {
-        let (clips, shots) = (storage.clips_dir(), storage.screenshots_dir());
+        let Dirs { clips, shots, .. } = storage.dirs();
         let mut options = detector.engine_args();
         if !store.get().show_cursor {
             options.push("--no-cursor".into());
@@ -297,8 +307,9 @@ pub fn save_achievement_clip(app: &AppHandle, what: &str, achievement: Value) {
 /// A clip request: the user's go through the clip cooldown (spec
 /// record.replay-buffer), and one it ignores only leaves a line in the log.
 fn save_clip_for(app: &AppHandle, source: ClipSource, what: &str, achievement: Option<Value>) {
+    let asked = Instant::now();
     let requests = app.state::<ClipRequests>();
-    if let Admission::Ignored { since } = requests.cooldown.lock().unwrap().admit(source, Instant::now()) {
+    if let Admission::Ignored { since } = requests.cooldown.lock().unwrap().admit(source, asked) {
         requests.ignored.fetch_add(1, Ordering::SeqCst);
         log!("clip request by {what} ignored: {} ms after the last one (clip cooldown)", since.as_millis());
         return;
@@ -306,19 +317,48 @@ fn save_clip_for(app: &AppHandle, source: ClipSource, what: &str, achievement: O
     log!("clip requested by {what}");
     let app = app.clone();
     std::thread::spawn(move || {
-        let _ = request_clip_now(&app, source, achievement);
+        let _ = request_clip_now(&app, source, achievement, asked);
     });
 }
 
-/// The rest of a clip request, on a thread of its own: refused, or sent to the
-/// engine, which is restarted when it is stuck (A38); the windows and the player
-/// are told. Returns what the windows got.
-fn request_clip_now(app: &AppHandle, source: ClipSource, achievement: Option<Value>) -> Result<Value, String> {
+/// What is being recorded now, for a clip request or an achievement.
+fn recording_now(app: &AppHandle) -> clip::Recording {
+    let detector = app.state::<Arc<Detector>>();
+    clip::Recording {
+        enabled: detector.enabled(),
+        disk_paused: app.state::<Arc<Storage>>().is_paused(),
+        buffer_runs: detector.recording(),
+        session: detector.records_session(),
+        needs_admin: detector.needs_admin_game(),
+    }
+}
+
+/// What a clip request gets now.
+fn clip_answer(app: &AppHandle) -> Answer {
+    clip::answer(&recording_now(app))
+}
+
+/// The rest of a clip request made at `asked`, on a thread of its own: refused, turned
+/// into a marker in the session being recorded, or sent to the engine, which is
+/// restarted when it is stuck (A38); the windows and the player are told. Returns what
+/// the windows got.
+fn request_clip_now(app: &AppHandle, source: ClipSource, achievement: Option<Value>, asked: Instant) -> Result<Value, String> {
     let engine = app.state::<Engine>();
     let notifier = app.state::<Notifier>();
     let detector = app.state::<Arc<Detector>>();
-    let recording = clip::Recording { enabled: detector.enabled(), disk_paused: app.state::<Arc<Storage>>().is_paused(), buffer_runs: detector.recording(), needs_admin: detector.needs_admin_game() };
-    if let Some(refusal) = clip::refusal(&recording) {
+    let refusal = match clip_answer(app) {
+        Answer::Clip => None,
+        // The session began after the unlock, while its clip waited, and ended the
+        // replay buffer that had it.
+        Answer::Marker if achievement.is_some() => {
+            let message = t!("The session is being recorded");
+            log!("automatic clip not saved: {message}");
+            return Err(message);
+        }
+        Answer::Marker => return add_marker(app, asked),
+        Answer::Refused(refusal) => Some(refusal),
+    };
+    if let Some(refusal) = refusal {
         // The reason as Laurel's window and an ordinary notice give it, then
         // the notice over a fullscreen program, with what to do (A32).
         let (message, title, detail) = match &refusal {
@@ -371,7 +411,10 @@ fn request_clip_now(app: &AppHandle, source: ClipSource, achievement: Option<Val
             attach_game(app, saved);
             let secs = engine.state()["info"]["bufferSecs"].as_u64().unwrap_or_default();
             match &achievement {
-                Some(a) => notifier.notify(Kind::AutoClip, &t!("Achievement clip saved"), a["name"].as_str().unwrap_or_default()),
+                Some(a) => {
+                    saved["automatic"] = json!(true);
+                    notifier.notify(Kind::AutoClip, &t!("Achievement clip saved"), a["name"].as_str().unwrap_or_default());
+                }
                 None => {
                     let detail = match library::game_name(&saved["game"]) {
                         Some(game) => t!("Last {secs} s · {game}", secs = secs, game = game),
@@ -387,6 +430,51 @@ fn request_clip_now(app: &AppHandle, source: ClipSource, achievement: Option<Val
         Err(e) => notifier.notify(Kind::Error, &t!("Clip not saved"), e),
     }
     report(app, "clip-saved", "saveClip", result.clone());
+    result
+}
+
+/// Marks an achievement in the session being recorded, at the moment it was `unlocked`
+/// (autoclip.steam-achievements); one that cannot be marked is only logged.
+pub fn mark_achievement(app: &AppHandle, unlocked: Instant, achievement: &Value) {
+    match put_marker(&app.state::<Arc<Library>>(), app.state::<Engine>().inner(), unlocked, Some(achievement), &Instant::now) {
+        Ok(marker) => {
+            let name = achievement["name"].as_str().unwrap_or_default();
+            app.state::<Notifier>().notify(Kind::AutoMarker, &t!("Achievement marked"), &format!("{} · {name}", clock(marker.at_ms)));
+            let mut added = marker_added(&marker);
+            added["automatic"] = json!(true);
+            report(app, "marker-added", "addMarker", Ok(added));
+        }
+        Err(e) => log!("achievement not marked: {e:?}"),
+    }
+}
+
+/// What the windows are told of a marker put in the session.
+fn marker_added(marker: &Marker) -> Value {
+    json!({ "path": marker.path, "atMs": marker.at_ms })
+}
+
+/// Puts the player's marker in the session being recorded, at the moment it was `asked`
+/// for (spec clip.bookmarks), and tells them, once it is on the disk, and the windows.
+fn add_marker(app: &AppHandle, asked: Instant) -> Result<Value, String> {
+    let notifier = app.state::<Notifier>();
+    let result = match put_marker(&app.state::<Arc<Library>>(), app.state::<Engine>().inner(), asked, None, &Instant::now) {
+        Ok(marker) => {
+            let game = app.state::<Arc<Detector>>().current().map_or_else(String::new, |g| format!(" · {}", g.id.name));
+            notifier.notify(Kind::Marker, &t!("Marker added"), &format!("{}{game}", clock(marker.at_ms)));
+            Ok(marker_added(&marker))
+        }
+        Err(e) => {
+            log!("no marker put: {e:?}");
+            let message = match e {
+                NotMarked::NoSession => t!("The session has just started or ended. Try again in a moment."),
+                NotMarked::Engine(_) => t!("The recorder did not answer. Try again in a moment."),
+                NotMarked::Index(_) => t!("The library could not be written. Check the free space on the disk and try again."),
+            };
+            notifier.notify(Kind::Error, &t!("Marker not added"), &message);
+            Err(message)
+        }
+    };
+    report(app, "marker-added", "addMarker", result.clone());
     result
 }
 
@@ -436,7 +524,7 @@ fn attach_game(app: &AppHandle, saved: &mut Value) {
 }
 
 /// After the engine saved a clip or screenshot: names it after the pattern, adds
-/// it to the library and applies the folder size limit. `saved["path"]` is
+/// it to the library and applies the size limits. `saved["path"]` is
 /// updated to the final name.
 fn finish_saved(app: &AppHandle, saved: &mut Value) {
     finish_saved_for(app, saved, None);
@@ -460,19 +548,23 @@ fn finish_saved_for(app: &AppHandle, saved: &mut Value, achievement: Option<&Val
         }
         Err(e) => log!("library: could not index {path}: {e}"),
     }
-    let removed = storage.enforce_limit(&library);
-    if !removed.is_empty() {
-        log!("storage limit: removed {removed:?}");
-        let _ = app.emit("storage-pruned", json!({ "paths": removed }));
-        let _ = app.emit("library-changed", Value::Null);
-    }
+    storage::enforce_limits(app);
 }
 
-/// Pauses recording when the capture drive is almost full and resumes it when
-/// there is room again (spec storage.limits), telling the player both times.
+/// Watches the room on the disk (spec storage.limits). While a session is recorded, the
+/// old ones leave as it grows over their size limit. Recording pauses when the capture
+/// drive is almost full and resumes when there is room again, and the player is told both
+/// times.
 fn watch_disk(app: AppHandle) {
     std::thread::spawn(move || loop {
         let storage = app.state::<Arc<Storage>>();
+        // First, as it can give back the room that recording would pause for.
+        if !app.state::<Arc<Detector>>().open_sessions().is_empty() {
+            storage::enforce_limits(&app);
+            if app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false)) {
+                storage::tell_state(&app); // the session's size, in Settings
+            }
+        }
         if let Some(pause) = storage.disk_transition() {
             let free_gb = storage.free_space().0.unwrap_or_default() as f64 / (1u64 << 30) as f64;
             app.state::<Arc<Detector>>().set_disk_paused(pause);
@@ -484,7 +576,7 @@ fn watch_disk(app: AppHandle) {
                 log!("disk space back ({free_gb:.1} GB free): recording resumed");
                 notifier.notify(Kind::Info, &t!("Recording resumed"), &t!("{free} GB free on the capture drive", free = i18n::number(free_gb, 1)));
             }
-            let _ = app.emit("storage-state", storage.state(&app.state::<Arc<Library>>()));
+            storage::tell_state(&app);
         }
         std::thread::sleep(DISK_CHECK);
     });
@@ -515,9 +607,8 @@ fn watch_engine_state(app: &AppHandle) {
             *previous_encoder = encoder;
         }
         if now == "ready" && *previous != "ready" {
-            let detector = handle.state::<Arc<Detector>>().inner().clone();
             // Off the event thread: the detector waits for engine replies.
-            std::thread::spawn(move || detector.engine_ready());
+            handle.state::<EngineEvents>().ready();
             if handle.state::<Arc<Detector>>().mode() != Mode::Detect && !handle.state::<Arc<Storage>>().is_paused() {
                 let secs = state["info"]["bufferSecs"].as_u64().unwrap_or_default();
                 notifier.notify(Kind::Info, &t!("Recording|notice"), &t!("Laurel keeps the last {secs} s", secs = secs));
@@ -528,6 +619,7 @@ fn watch_engine_state(app: &AppHandle) {
         // A15: the supervisor gave up on the engine; nothing records until the player
         // restarts it, so this shows over the game even with notices off.
         if now == "failed" && *previous != "failed" {
+            handle.state::<EngineEvents>().failed();
             notifier.notify_critical(&t!("Laurel stopped recording"), &t!("The recording engine failed. Open Laurel to restart it."));
         }
         *previous = now;
@@ -565,10 +657,17 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+/// Ends the engine, for Laurel to close or to be updated, and waits for the session it
+/// recorded to be in the library.
+fn stop_engine(app: &AppHandle) {
+    app.state::<Engine>().shutdown();
+    app.state::<EngineEvents>().finish();
+}
+
 fn quit(app: &AppHandle) {
     log!("quit requested");
     app.state::<Arc<steam::Achievements>>().shutdown();
-    app.state::<Engine>().shutdown();
+    stop_engine(app);
     app.exit(0);
 }
 
@@ -628,7 +727,9 @@ fn get_settings(app: AppHandle) -> Value {
     v["languageResolved"] = json!(i18n::current());
     v["systemLanguage"] = json!(i18n::system());
     v["autostart"] = Value::Bool(win::autostart_command(AUTOSTART_NAME).is_some());
-    v["storage"] = app.state::<Arc<Storage>>().state(&app.state::<Arc<Library>>());
+    // What a session takes of the disk with these settings (spec record.full-session).
+    v["sessionBytesPerHour"] = json!(app.state::<Arc<Store>>().get().session_bytes_per_hour());
+    v["storage"] = storage::state(&app);
     v
 }
 
@@ -669,6 +770,7 @@ fn set_settings(app: AppHandle, settings: Value) -> Result<Value, String> {
     saved.map_err(|e| e.to_string())?;
     log!("settings: {}", new.to_json());
     app.state::<Arc<Detector>>().set_screen(screen);
+    app.state::<Arc<Detector>>().set_sessions(new.records_sessions());
     if fewer_days {
         let removed = app.state::<Arc<Library>>().expire(new.deleted_days, new.recycle);
         if !removed.is_empty() {
@@ -711,12 +813,7 @@ fn set_settings(app: AppHandle, settings: Value) -> Result<Value, String> {
         log!("settings: video changed, restarting the engine");
         app.state::<Engine>().restart();
     }
-    let removed = app.state::<Arc<Storage>>().enforce_limit(&app.state::<Arc<Library>>());
-    if !removed.is_empty() {
-        log!("storage limit: removed {removed:?}");
-        let _ = app.emit("storage-pruned", json!({ "paths": removed }));
-        let _ = app.emit("library-changed", Value::Null);
-    }
+    storage::enforce_limits(&app);
     Ok(get_settings(app))
 }
 
@@ -936,8 +1033,9 @@ fn games_set_ignored(app: AppHandle, key: String, name: String, ignored: bool) -
 }
 
 /// Switches the capture folder (spec storage.location): the folder must be
-/// writable; existing clips and screenshots move with it when `move_items` is set.
-/// The engine restarts to save into the new folder.
+/// writable; existing clips, screenshots and sessions move with it when `move_items`
+/// is set. The engine restarts to save into the new folder; the session it ends goes
+/// there too (sessions.rs).
 #[tauri::command]
 async fn change_folder(app: AppHandle, folder: String, move_items: bool) -> Result<Value, String> {
     let task = app.clone();
@@ -953,12 +1051,12 @@ async fn change_folder(app: AppHandle, folder: String, move_items: bool) -> Resu
         let mut settings = store.get();
         settings.folder = new.display().to_string();
         store.set(settings).map_err(|e| e.to_string())?;
-        let (clips, shots) = (storage.clips_dir(), storage.screenshots_dir());
-        for dir in [&clips, &shots] {
+        let dirs = storage.dirs();
+        for dir in [&dirs.clips, &dirs.shots, &dirs.sessions] {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             task.asset_protocol_scope().allow_directory(dir, true).map_err(|e| e.to_string())?;
         }
-        library.set_dirs(clips, shots);
+        library.set_dirs(dirs);
         let trash = library.ensure_trash()?;
         task.asset_protocol_scope().allow_directory(&trash, true).map_err(|e| e.to_string())?;
         library.scan()?;
@@ -970,12 +1068,6 @@ async fn change_folder(app: AppHandle, folder: String, move_items: bool) -> Resu
     .map_err(|e| e.to_string())??;
     let _ = app.emit("library-changed", Value::Null);
     Ok(summary)
-}
-
-/// Tells the windows that the library and the room it takes changed.
-fn library_changed(app: &AppHandle) {
-    let _ = app.emit("library-changed", Value::Null);
-    let _ = app.emit("storage-state", app.state::<Arc<Storage>>().state(&app.state::<Arc<Library>>()));
 }
 
 /// Runs `action` on each path off the main thread, as [`item_results`] gives them.
@@ -1148,25 +1240,46 @@ async fn library_replace_with_trim(app: AppHandle, original: String, copy: Strin
         Ok(r) => log!("trim took its original's place: {} (original to {})", r["item"]["path"], r["deleted"]["path"]),
         Err(e) => log!("trim could not take its original's place: {e}"),
     }
-    library_changed(&app);
+    storage::tell_library_changed(&app);
     result
 }
 
-/// What the trim needs from a clip (spec edit.trim): its frame and keyframe times
-/// and the small frames of the timeline.
+/// What the trim needs from a clip or a session (spec edit.trim): the times of its frames
+/// (`mp4::VideoFrames::runs`) and of its keyframes, and, with `pictures`, the small frames
+/// of a clip's timeline; a session's come one by one (`library_still`).
 #[tauri::command]
-async fn library_trim_info(app: AppHandle, path: String) -> Result<Value, String> {
+async fn library_trim_info(app: AppHandle, path: String, pictures: bool) -> Result<Value, String> {
     let library = app.state::<Arc<Library>>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let video = library.video_frames(&path).unwrap_or_default();
-        let frames = library.timeline(&path, 12).unwrap_or_else(|e| {
+        let runs: Vec<Value> = video.runs().iter().map(|r| json!({ "start": r.start, "step": r.step, "count": r.count })).collect();
+        let frames = if pictures { library.timeline(&path, 12) } else { Ok(vec![]) };
+        let frames = frames.unwrap_or_else(|e| {
             log!("trim timeline of {path}: {e}");
             vec![]
         });
-        json!({ "keyframes": video.keyframes, "frameTimes": video.times, "frames": frames })
+        json!({ "keyframes": video.keyframes, "frameRuns": runs, "frames": frames })
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// A small picture of a session at a moment (spec library.sessions), for the trim bar and
+/// the list of markers.
+#[tauri::command]
+async fn library_still(library: tauri::State<'_, Arc<Library>>, path: String, at: f64) -> Result<PathBuf, String> {
+    let library = library.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || library.still(&path, at)).await.map_err(|e| e.to_string())?
+}
+
+/// Puts a marker in a session of the library, or takes one off (spec library.sessions),
+/// and gives the session.
+#[tauri::command]
+async fn library_marker(app: AppHandle, path: String, at_ms: u64, achievement: Option<Value>, on: bool) -> Result<Value, String> {
+    let library = app.state::<Arc<Library>>().inner().clone();
+    let item = tauri::async_runtime::spawn_blocking(move || library.set_marker(&path, at_ms, achievement.as_ref(), on)).await.map_err(|e| e.to_string())??;
+    let _ = app.emit("library-changed", Value::Null);
+    Ok(item)
 }
 
 /// Deletes a clip or screenshot from the viewer: the file goes to the Recycle Bin.
@@ -1175,7 +1288,7 @@ async fn library_delete(app: AppHandle, paths: Vec<String>) -> Result<Value, Str
     let library = app.state::<Arc<Library>>().inner().clone();
     let result = for_each_item(paths, move |path| library.delete(path)).await?;
     log!("deleted to Recently deleted: {}", result["items"].as_array().map_or(0, Vec::len));
-    library_changed(&app);
+    storage::tell_library_changed(&app);
     Ok(result)
 }
 
@@ -1185,12 +1298,12 @@ async fn library_restore(app: AppHandle, paths: Vec<String>) -> Result<Value, St
     let library = app.state::<Arc<Library>>().inner().clone();
     let result = for_each_item(paths, move |path| library.restore(path)).await?;
     log!("restored from Recently deleted: {}", result["items"].as_array().map_or(0, Vec::len));
-    library_changed(&app);
+    storage::tell_library_changed(&app);
     Ok(result)
 }
 
 /// Removes items from Recently deleted for good, or all of them without `paths`:
-/// to the Recycle Bin when the storage setting says so.
+/// to the Recycle Bin when the storage setting says so, but the sessions.
 #[tauri::command]
 async fn library_purge(app: AppHandle, paths: Option<Vec<String>>) -> Result<Value, String> {
     let library = app.state::<Arc<Library>>().inner().clone();
@@ -1201,7 +1314,7 @@ async fn library_purge(app: AppHandle, paths: Option<Vec<String>>) -> Result<Val
     };
     let result = for_each_item(paths, move |path| library.purge(path, recycle).map(|()| json!(path))).await?;
     log!("removed for good from Recently deleted: {}", result["items"].as_array().map_or(0, Vec::len));
-    library_changed(&app);
+    storage::tell_library_changed(&app);
     Ok(result)
 }
 
@@ -1213,7 +1326,7 @@ fn watch_deleted(app: AppHandle) {
         let removed = app.state::<Arc<Library>>().expire(settings.deleted_days, settings.recycle);
         if !removed.is_empty() {
             log!("recently deleted: {} item(s) past {} day(s) removed", removed.len(), settings.deleted_days);
-            library_changed(&app);
+            storage::tell_library_changed(&app);
         }
         std::thread::sleep(Duration::from_secs(600));
     });
@@ -1409,7 +1522,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", t!("Open Laurel"), true, None::<&str>)?;
     let settings = app.state::<Arc<Store>>().get();
     let toggle = CheckMenuItem::with_id(app, "toggle", format!("{}{}", t!("Recording"), hotkey_suffix(&settings, "toggle")), true, settings.recording_enabled, None::<&str>)?;
-    let clip = MenuItem::with_id(app, "clip", format!("{}{}", t!("Save clip"), hotkey_suffix(&settings, "clip")), true, None::<&str>)?;
+    let clip = MenuItem::with_id(app, "clip", clip_item_text(app, &settings), true, None::<&str>)?;
     let shot = MenuItem::with_id(app, "shot", format!("{}{}", t!("Screenshot"), hotkey_suffix(&settings, "screenshot")), true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", t!("Quit"), true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &toggle, &clip, &shot, &PredefinedMenuItem::separator(app)?, &quit_item])?;
@@ -1457,6 +1570,8 @@ fn tray_state(app: &AppHandle) -> (&'static str, String) {
         ("attention", t!("Laurel: paused, the disk is almost full"))
     } else if game["needsAdmin"] == true {
         ("attention", t!("Laurel: {name} needs administrator", name = name))
+    } else if game["session"] == true {
+        ("recording", t!("Laurel: recording the session of {name}", name = name))
     } else if game["recording"] == true && game["capture"] == "screen" {
         ("recording", t!("Laurel: recording the screen"))
     } else if game["recording"] == true && !game["game"].is_null() {
@@ -1469,11 +1584,18 @@ fn tray_state(app: &AppHandle) -> (&'static str, String) {
 }
 
 /// Keeps the tray icon on the recorder state, in the set for the taskbar theme
-/// (light or dark) and at the system's small icon size.
+/// (light or dark) and at the system's small icon size, and the clip item on what a
+/// clip request does.
 fn watch_tray(app: AppHandle) {
     std::thread::spawn(move || {
         let mut shown = None;
+        let mut marking = false;
         loop {
+            let marks = clip_answer(&app) == Answer::Marker;
+            if marks != marking {
+                update_tray(&app);
+                marking = marks;
+            }
             let (state, tooltip) = tray_state(&app);
             let theme = if win::taskbar_light() { "light" } else { "dark" };
             let want = win::small_icon_size();
@@ -1540,6 +1662,8 @@ fn selftest(app: AppHandle) {
     let notifier = app.state::<Notifier>().inner().clone();
     let user_settings = notifier.settings();
     let _ = notifier.set_settings(Settings { overlay: true, sounds: false, ..user_settings.clone() });
+    // The checks before check_sessions are of the clips, whatever the user's mode.
+    app.state::<Arc<Detector>>().set_sessions(false);
     // The checks read the English texts.
     i18n::set("en");
     let run = || -> Result<(), String> {
@@ -1588,6 +1712,7 @@ fn selftest(app: AppHandle) {
         clip()?;
         check_games(&app, &engine)?;
         check_window_only(&app, &engine)?;
+        check_sessions(&app, &engine)?;
         check_hotkeys(&app)?;
         check_toggle_and_cursor(&app, &engine)
     };
@@ -1749,7 +1874,7 @@ fn check_stuck_engine(app: &AppHandle, engine: &Engine, wait_ready: &dyn Fn(&str
     let hang = std::thread::spawn(move || holder.request("simulateHang", json!({ "secs": 90 }), Duration::from_secs(100)));
     std::thread::sleep(Duration::from_secs(1));
     let asked = Instant::now();
-    let result = request_clip_now(app, ClipSource::Hotkey, None);
+    let result = request_clip_now(app, ClipSource::Hotkey, None, Instant::now());
     let expired = asked.elapsed();
     let deadline = Instant::now() + Duration::from_secs(20);
     while engine.state()["state"] == "ready" {
@@ -1822,7 +1947,7 @@ fn check_stuck_engine(app: &AppHandle, engine: &Engine, wait_ready: &dyn Fn(&str
     }
     std::thread::sleep(Duration::from_secs(4));
     let before = engine_log_len();
-    let saved = request_clip_now(app, ClipSource::Hotkey, None)?;
+    let saved = request_clip_now(app, ClipSource::Hotkey, None, Instant::now())?;
     let text = engine_log_since(before);
     let steps: Vec<&str> = text.lines().filter(|l| l.contains("[laurel] clip") || l.contains("thumbnail") || l.contains("[laurel] hang:")).collect();
     log!("[selftest] stuck engine: the new engine saved {}; the steps: {steps:?}", saved["path"]);
@@ -1898,7 +2023,7 @@ fn check_health(engine: &Engine, wait_ready: &dyn Fn(&str) -> Result<(), String>
         "[laurel] health: the graphics device was lost: 0x887A0005 (DXGI_ERROR_DEVICE_REMOVED, simulated)",
         "==== engine exited: exit code 60 (the engine's graphics device was lost)",
         "[laurel] health: the replay buffer got no video frame for 20 s",
-        "==== engine exited: exit code 61 (the replay buffer got no video)",
+        "==== engine exited: exit code 61 (the recording got no video)",
     ] {
         if !lines.iter().any(|l| l.contains(needed)) {
             return Err(format!("engine.log has no \"{needed}\""));
@@ -2247,6 +2372,15 @@ fn quiet_window(shell: &std::path::Path, title: &str) -> Result<std::process::Ch
     std::process::Command::new(shell).args(["-NoProfile", "-Command", &form]).creation_flags(0x0800_0000).spawn().map_err(|e| e.to_string())
 }
 
+/// Runs `check` with a quiet window open, and closes it.
+fn with_quiet_window(shell: &std::path::Path, title: &str, check: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let mut window = quiet_window(shell, title)?;
+    let result = check();
+    let _ = window.kill();
+    let _ = window.wait();
+    result
+}
+
 /// Waits up to 25 s for `done`.
 fn wait_until(what: &str, done: &dyn Fn() -> bool) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -2329,6 +2463,193 @@ fn check_window_only(app: &AppHandle, engine: &Engine) -> Result<(), String> {
     detector.set_mode(Mode::Fixed("none".into()));
     detector.set_curated(games::Curated::shipped());
     detector.set_screen(screen);
+    outcome
+}
+
+/// Self-test of the whole sessions (spec record.full-session) with the real engine: in
+/// the whole session mode, a game (a PowerShell window) is recorded to one file from its
+/// capture to its close, with no replay buffer; two clip requests in a row meanwhile put
+/// one marker where the session is (spec clip.bookmarks), and two achievements unlocked
+/// together, without Steam, put one each where they were unlocked (spec
+/// autoclip.steam-achievements); the markers keep it, although it is under a minute, and
+/// the file is then in the library with them, from where a part of it is saved as a clip.
+/// In another game, the disk almost full ends a session, which its marker keeps, and room
+/// again starts another file; over their size limit (spec storage.limits), the two in the
+/// library then leave while that one goes on, past the Recycle Bin and with no clip; and it,
+/// under a minute, without a marker and ended by the change of the mode during a game, is
+/// discarded, with the replay buffer back. The engine is then killed during a session: the
+/// next engine records another one, and the interrupted one is recovered with its marker
+/// once the game closes. The rules are tests of laurel-app-core.
+fn check_sessions(app: &AppHandle, engine: &Engine) -> Result<(), String> {
+    let detector = app.state::<Arc<Detector>>().inner().clone();
+    let store = app.state::<Arc<Store>>().inner().clone();
+    let library = app.state::<Arc<Library>>().inner().clone();
+    let open = detector.games_open();
+    if !open.is_empty() {
+        log!("[selftest] games open ({open:?}): the sessions are not checked");
+        return Ok(());
+    }
+    let settings = store.get();
+    let (shell, name) = (powershell(), "Laurel self-test session");
+    let mut custom = settings.custom_games.clone();
+    custom.push(CustomGame { path: shell.to_string_lossy().into_owned(), name: name.into() });
+    let achievements = app.state::<Arc<steam::Achievements>>().inner().clone();
+    store.set(Settings { custom_games: custom, ..selftest_achievements(&achievements, &settings) }).map_err(|e| e.to_string())?;
+    let mode = |mode: &str| {
+        let mut chosen = store.get().to_json();
+        chosen["recordingMode"] = json!(mode);
+        set_settings(app.clone(), chosen).map(|_| ())
+    };
+    let status = || engine.request("status", Value::Null, SHOT_TIMEOUT);
+    let recording = || status().is_ok_and(|s| s["session"]["state"] == "recording" && s["recording"] == false);
+    let sessions = || library.list(Some("session"), None);
+    let outcome = (|| -> Result<(), String> {
+        // Those that a run that failed left in the self-test's own library.
+        for left in sessions()? {
+            library.purge(left["path"].as_str().unwrap_or_default(), false)?;
+        }
+        mode("session")?;
+        detector.set_screen(None);
+        detector.set_mode(Mode::Detect);
+        let marked = std::cell::Cell::new(0);
+        with_quiet_window(&shell, name, || {
+            wait_until("the session", &recording)?;
+            std::thread::sleep(Duration::from_secs(6));
+            let before = status()?["session"].clone();
+            let path = before["path"].as_str().unwrap_or_default();
+            save_clip(app, ClipSource::TitleBar);
+            save_clip(app, ClipSource::Tray);
+            wait_until("the marker", &|| library.markers(path).is_ok_and(|m| !m.is_empty()))?;
+            std::thread::sleep(Duration::from_millis(500));
+            let markers = library.markers(path)?;
+            log!("[selftest] session: {before}; {}; two clip requests meanwhile: markers at {markers:?} ms", detector.snapshot());
+            let listed = sessions()?.len();
+            library.scan()?;
+            if detector.snapshot()["session"] != true || listed + sessions()?.len() > 0 {
+                return Err("the session was not being recorded, or was already in the library".into());
+            }
+            let now = before["recordedMs"].as_u64().unwrap_or_default();
+            if now < 5000 || markers.len() != 1 || !(now..now + 1000).contains(&markers[0]) {
+                return Err("the clip requests did not put one marker where the session was".into());
+            }
+            marked.set(markers[0]);
+
+            // Told a second after they were unlocked, as when the helper is held up.
+            let key = detector.current().ok_or("no game during the session")?.id.key;
+            let now = status()?["session"]["recordedMs"].as_u64().unwrap_or_default();
+            let at_ms = steam::now_ms() - 1000;
+            for (id, name) in [("LAUREL_SELFTEST_1", "Self-test trophy"), ("LAUREL_SELFTEST_2", "Second trophy"), ("LAUREL_SELFTEST_3", "Common trophy")] {
+                achievements.on_unlock(480, &key, name, &json!({ "id": id, "name": name, "description": "", "atMs": at_ms }));
+            }
+            let markers: Vec<u64> = library.markers(path)?.into_iter().filter(|at| *at != marked.get()).collect();
+            log!("[selftest] session at {now} ms: two achievements that count and one that does not, unlocked 1000 ms before: markers at {markers:?} ms");
+            // Around that second before `now`, by what the engine's answers take, and well
+            // before the moment they were told.
+            if markers.len() != 2 || !markers.iter().all(|at| (now - 1200..now - 500).contains(at)) {
+                return Err("the achievements did not put two markers where they were unlocked".into());
+            }
+            Ok(())
+        })?;
+        wait_until("the session in the library", &|| sessions().is_ok_and(|s| !s.is_empty()))?;
+        let session = sessions()?.remove(0);
+        log!("[selftest] session in the library: {session}");
+        let path = session["path"].as_str().unwrap_or_default();
+        let in_folder = Path::new(path).parent() == Some(app.state::<Arc<Storage>>().dirs().sessions.as_path());
+        let thumbnail = session["thumbnail"].as_str().is_some_and(|t| Path::new(t).exists());
+        if !in_folder || !fileish_name(path).starts_with(name) || session["game"] != name || session["audioTracks"] != 3 || !thumbnail || session["durationMs"].as_i64().unwrap_or_default() < 5000 {
+            return Err("the session is not in the library as it should be".into());
+        }
+        let markers: Vec<(u64, &str)> = session["markers"].as_array().into_iter().flatten().map(|m| (m["atMs"].as_u64().unwrap_or_default(), m["achievement"]["name"].as_str().unwrap_or_default())).collect();
+        let mut names: Vec<&str> = markers.iter().map(|(_, name)| *name).collect();
+        names.sort_unstable();
+        if names != ["", "Second trophy", "Self-test trophy"] || !markers.contains(&(marked.get(), "")) {
+            return Err("the session's markers are not in its library item".into());
+        }
+        let part = library.trim(path, 1.0, 4.0, false)?;
+        log!("[selftest] part of the session: {part}");
+        if part["kind"] != "clip" || !(2500..=4500).contains(&part["durationMs"].as_i64().unwrap_or_default()) {
+            return Err("the part of the session is not a clip of about 3 s".into());
+        }
+
+        with_quiet_window(&shell, name, || {
+            wait_until("another session", &recording)?;
+            std::thread::sleep(Duration::from_secs(2));
+            let recorded = || Ok::<String, String>(status()?["session"]["path"].as_str().unwrap_or_default().to_string());
+            let (storage, chosen, second) = (app.state::<Arc<Storage>>(), store.get(), recorded()?);
+            save_clip(app, ClipSource::Tray);
+            wait_until("a marker in the second session", &|| library.markers(&second).is_ok_and(|m| !m.is_empty()))?;
+            store.set(Settings { min_free_gb: u32::MAX, ..chosen.clone() }).map_err(|e| e.to_string())?;
+            wait_until("the session to end with the disk almost full", &|| storage.is_paused() && status().is_ok_and(|s| s["session"].is_null() && s["recording"] == false))?;
+            wait_until("that session in the library", &|| sessions().is_ok_and(|s| s.len() == 2))?;
+            store.set(chosen.clone()).map_err(|e| e.to_string())?;
+            wait_until("a session in another file with room again", &recording)?;
+            let third = recorded()?;
+            log!("[selftest] disk almost full during a session: {second} kept, then {third} recorded");
+            if third == second || third == path || storage.is_paused() {
+                return Err("the disk almost full did not end the session and start another".into());
+            }
+
+            // The first leaves while the third is recorded; the second is the last one in the
+            // library, which stays.
+            let clips = library.list(Some("clip"), None)?.len();
+            store.set(Settings { session_limit_enabled: true, session_limit_gb: 0, recycle: true, ..chosen.clone() }).map_err(|e| e.to_string())?;
+            wait_until("the oldest session to leave for the size limit", &|| sessions().is_ok_and(|s| s.len() == 1))?;
+            store.set(chosen).map_err(|e| e.to_string())?;
+            let in_bin = selftest_recycled()?.iter().any(|i| fileish_name(&i.original).eq_ignore_ascii_case(fileish_name(path)));
+            let clips_left = library.list(Some("clip"), None)?.len();
+            log!("[selftest] sessions over their size limit: {path} left the library (on the disk {}, in the Recycle Bin {in_bin}), {clips_left} of {clips} clips left; {}", Path::new(path).exists(), status()?["session"]);
+            if Path::new(path).exists() || in_bin || clips_left != clips || !Path::new(&second).exists() || recorded()? != third || !Path::new(&third).exists() {
+                return Err("the sessions' size limit did not remove only the oldest session".into());
+            }
+
+            mode("clips")?;
+            wait_until("the replay buffer in place of the session", &|| status().is_ok_and(|s| s["session"].is_null() && s["recording"] == true))?;
+            wait_until("the short session to be discarded", &|| !Path::new(&third).exists())?;
+            log!("[selftest] session under a minute: {third} discarded; {} in the library; {}", sessions()?.len(), detector.snapshot());
+            if sessions()?.len() != 1 {
+                return Err("the short session was not discarded".into());
+            }
+            Ok(())
+        })?;
+
+        mode("session")?;
+        let interrupted = std::cell::RefCell::new(String::new());
+        with_quiet_window(&shell, name, || {
+            wait_until("a session to interrupt", &recording)?;
+            std::thread::sleep(Duration::from_secs(4));
+            let recorded = || Ok::<String, String>(status()?["session"]["path"].as_str().unwrap_or_default().to_string());
+            let path = recorded()?;
+            save_clip(app, ClipSource::Tray);
+            wait_until("a marker in the session to interrupt", &|| library.markers(&path).is_ok_and(|m| !m.is_empty()))?;
+            // The next fragments, one a second, take the marker's moment to the disk.
+            std::thread::sleep(Duration::from_secs(3));
+            engine.kill();
+            wait_until("a session in the engine that started again", &recording)?;
+            let next = recorded()?;
+            // Longer than Laurel takes to look for a session to recover.
+            std::thread::sleep(Duration::from_secs(6));
+            log!("[selftest] engine killed during a session: {path} interrupted, {next} recorded; {} in the library", sessions()?.len());
+            if next == path || !recording() || sessions()?.len() != 1 {
+                return Err("the engine's end did not start another session, or the interrupted one was recovered during the game".into());
+            }
+            interrupted.replace(path);
+            Ok(())
+        })?;
+        wait_until("the interrupted session in the library", &|| sessions().is_ok_and(|s| s.len() == 2))?;
+        let interrupted = interrupted.into_inner();
+        let session = sessions()?.into_iter().find(|s| s["path"] == interrupted.as_str()).ok_or("the session that was interrupted is not the one in the library")?;
+        let waiting = library.pending_sessions();
+        log!("[selftest] interrupted session recovered: {session}; still waiting: {waiting:?}");
+        if session["game"] != name || session["audioTracks"] != 3 || session["markers"].as_array().map_or(0, Vec::len) != 1 || session["durationMs"].as_i64().unwrap_or_default() < 5000 || !waiting.is_empty() {
+            return Err("the interrupted session is not in the library as it should be".into());
+        }
+        wait_until("the game to close", &|| detector.current().is_none())?;
+        wait_until("recording to pause", &|| status().is_ok_and(|s| s["recording"] == false))
+    })();
+    detector.set_mode(Mode::Fixed("none".into()));
+    detector.set_sessions(false);
+    detector.set_screen(detect::screen_of(&settings));
+    store.set(settings).map_err(|e| e.to_string())?;
     outcome
 }
 
@@ -2819,44 +3140,32 @@ fn check_storage(app: &AppHandle, engine: &Engine) -> Result<(), String> {
     Ok(())
 }
 
-/// Self-test of the Steam achievement auto-clips (autoclip.steam-achievements),
-/// without Steam: the rules that pick which unlocks are clipped, then two unlocks
-/// given to the module a moment apart, which must make one clip named after the
-/// first and marked with both in the library.
-fn check_autoclip(app: &AppHandle) -> Result<(), String> {
-    let base = Settings { steam_any: false, steam_rare: true, steam_ultra: true, ..Settings::default() };
-    let cases = [
-        (base.clone(), Some(2.0), Some("ultra-rare")),
-        (base.clone(), Some(7.5), Some("rare")),
-        (base.clone(), Some(50.0), None),
-        (base.clone(), None, None),
-        (Settings { steam_ultra: false, ..base.clone() }, Some(2.0), Some("rare")),
-        (Settings { steam_any: true, ..base.clone() }, Some(50.0), Some("any")),
-        (Settings { steam_any: true, ..base.clone() }, None, Some("any")),
-    ];
-    let wrong: Vec<String> = cases
-        .iter()
-        .filter(|(s, p, want)| steam::clipped_as(s, *p) != *want)
-        .map(|(s, p, want)| format!("{p:?} any={} rare={} ultra={} wanted {want:?}", s.steam_any, s.steam_rare, s.steam_ultra))
-        .collect();
-    log!("[selftest] auto-clip rules: {} cases, wrong: {wrong:?}", cases.len());
-    if !wrong.is_empty() {
-        return Err("auto-clip rules".into());
-    }
+/// The self-test's achievements, of which the first two count with the settings returned:
+/// LAUREL_SELFTEST_1 is ultra rare, LAUREL_SELFTEST_2 is rare, and another has no known
+/// share of players.
+fn selftest_achievements(achievements: &steam::Achievements, settings: &Settings) -> Settings {
+    achievements.seed_percents(480, [("LAUREL_SELFTEST_1".to_string(), 2.0), ("LAUREL_SELFTEST_2".to_string(), 7.5)].into_iter().collect());
+    Settings { auto_clip: true, steam_achievements: true, steam_any: false, steam_rare: true, steam_ultra: true, steam_excluded: vec![], ..settings.clone() }
+}
 
+/// Self-test of the Steam achievement auto-clips (autoclip.steam-achievements),
+/// without Steam: two unlocks given to the module a moment apart, which must make one
+/// clip named after the first and marked with both in the library. The rules that pick
+/// which unlocks count are tests of laurel-app-core, and check_sessions has the unlocks
+/// during a session.
+fn check_autoclip(app: &AppHandle) -> Result<(), String> {
     let store = app.state::<Arc<Store>>();
     let before = store.get();
-    let _ = store.set(Settings { auto_clip: true, steam_achievements: true, steam_any: false, steam_rare: true, steam_ultra: true, steam_excluded: vec![], ..before.clone() });
     let achievements = app.state::<Arc<steam::Achievements>>();
+    let _ = store.set(selftest_achievements(&achievements, &before));
     achievements.set_delay(Duration::from_secs(1));
-    achievements.seed_percents(480, [("LAUREL_SELFTEST_1".to_string(), 2.0), ("LAUREL_SELFTEST_2".to_string(), 7.5)].into_iter().collect());
     let library = app.state::<Arc<Library>>();
     // Only a clip of this run counts: the library keeps those of a self-test that failed.
     let earlier: Vec<Value> = library.list(Some("clip"), None)?.into_iter().filter(|i| i["achievement"]["id"] == "LAUREL_SELFTEST_1").map(|i| i["path"].clone()).collect();
     let started = Instant::now();
-    achievements.on_unlock(480, "Laurel self-test", &json!({ "id": "LAUREL_SELFTEST_1", "name": "Self-test trophy", "description": "Checks the auto-clip" }));
+    achievements.on_unlock(480, "steam:480", "Laurel self-test", &json!({ "id": "LAUREL_SELFTEST_1", "name": "Self-test trophy", "description": "Checks the auto-clip" }));
     std::thread::sleep(Duration::from_millis(300));
-    achievements.on_unlock(480, "Laurel self-test", &json!({ "id": "LAUREL_SELFTEST_2", "name": "Second trophy", "description": "" }));
+    achievements.on_unlock(480, "steam:480", "Laurel self-test", &json!({ "id": "LAUREL_SELFTEST_2", "name": "Second trophy", "description": "" }));
     let mut found = None;
     while found.is_none() && started.elapsed() < Duration::from_secs(20) {
         std::thread::sleep(Duration::from_millis(250));
@@ -3042,6 +3351,8 @@ fn main() {
             library_trim,
             library_replace_with_trim,
             library_trim_info,
+            library_still,
+            library_marker,
             library_keep,
             library_tag,
             library_tag_click,
@@ -3129,15 +3440,13 @@ fn main() {
                 Err(_) => Mode::Detect,
             };
             log!("capture mode: {mode:?}");
-            let detector = Detector::new(app.handle().clone(), store.clone(), mode);
-            app.manage(detector.clone());
             let selftest_folder = selftest_mode.then(selftest_capture_dir);
             let storage = Arc::new(Storage::new(store.clone(), selftest_folder));
+            let detector = Detector::new(app.handle().clone(), store.clone(), storage.clone(), mode);
+            app.manage(detector.clone());
+            app.manage(EngineEvents::start(app.handle().clone()));
             if let Err(e) = storage::check_writable(&storage.folder()) {
                 log!("capture folder not writable: {e}");
-            }
-            for dir in [storage.clips_dir(), storage.screenshots_dir()] {
-                let _ = std::fs::create_dir_all(dir);
             }
             log!("capture folder: {}", storage.folder().display());
             app.manage(storage.clone());
@@ -3149,8 +3458,8 @@ fn main() {
             // would otherwise drop the player's items, with their games and Keep marks.
             let library_dir = if selftest_mode { selftest_library_dir() } else { work_dir.clone() };
             std::fs::create_dir_all(&library_dir)?;
-            let library = Arc::new(library::open(&library_dir, storage.clips_dir(), storage.screenshots_dir(), ffmpeg)?);
-            for dir in library.dirs() {
+            let library = Arc::new(library::open(&library_dir, storage.dirs(), ffmpeg)?);
+            for dir in library.served_dirs() {
                 let _ = std::fs::create_dir_all(&dir);
                 app.asset_protocol_scope().allow_directory(&dir, true)?;
             }
@@ -3159,13 +3468,14 @@ fn main() {
                 Err(e) => log!("recently deleted unavailable: {e}"),
             }
             app.manage(library.clone());
+            app.manage(SessionRecovery::start(app.handle().clone()));
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 match library.scan() {
                     Ok((added, removed)) => log!("library scan: {added} added, {removed} removed"),
                     Err(e) => log!("library scan failed: {e}"),
                 }
-                library_changed(&handle);
+                storage::tell_library_changed(&handle);
                 watch_deleted(handle);
             });
             // Recording starts before the windows: building them waits for WebView2,
@@ -3189,6 +3499,8 @@ fn main() {
             app.once("overlay-ready", move |_| announce_replaced_hotkeys(&handle));
             // The windows are created here, after every state they call into exists
             // (windows created from the config would load before setup runs).
+            // The main one is born without the focus: in the tray, its page would take
+            // itself for seen (card-motion.js). show_main gives it.
             let building = Instant::now();
             for label in ["overlay", "main"] {
                 if let Some(config) = app.config().app.windows.iter().find(|w| w.label == label) {
@@ -3232,7 +3544,7 @@ fn main() {
 
     app.run(|app, event| {
         if let RunEvent::Exit = event {
-            app.state::<Engine>().shutdown();
+            stop_engine(app);
         }
     });
 }

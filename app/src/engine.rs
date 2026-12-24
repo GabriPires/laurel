@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 
 use laurel_app_core::clip::{EngineRequests, RequestError};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::log::log;
+use crate::sessions::EngineEvents;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Quick failures in a row before the supervisor gives up (the UI can restart it).
@@ -50,10 +51,11 @@ fn describe_exit(status: &std::process::ExitStatus) -> String {
     };
     let name = match code {
         101 => Some("a Rust panic"),
-        // A24, A25: the engine's health watch (engine/src/health.rs).
+        // A24, A25, #59: the engine's health watch (engine/src/health.rs).
         60 => Some("the engine's graphics device was lost"),
-        61 => Some("the replay buffer got no video"),
+        61 => Some("the recording got no video"),
         62 => Some("the GPU to render on changed"),
+        63 => Some("the encoder failed"),
         0xC000_0005 => Some("STATUS_ACCESS_VIOLATION"),
         0xC000_001D => Some("STATUS_ILLEGAL_INSTRUCTION"),
         0xC000_00FD => Some("STATUS_STACK_OVERFLOW"),
@@ -81,7 +83,7 @@ pub struct EngineConfig {
     pub options: Box<dyn Fn() -> Vec<String> + Send + Sync>,
 }
 
-type Reply = Result<Value, String>;
+type Reply = Result<Value, RequestError>;
 
 #[derive(Clone)]
 pub struct Engine(Arc<Inner>);
@@ -161,13 +163,13 @@ impl Engine {
     }
 
     /// Sends a request and waits for its response.
-    pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Reply {
+    pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         self.send(method, params, timeout).map_err(|e| e.text(method))
     }
 
     /// `request`, telling a request the engine did not answer in its time from
-    /// one that failed.
-    pub fn send(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, RequestError> {
+    /// one that it refused and from one to an engine that ended.
+    pub fn send(&self, method: &str, params: Value, timeout: Duration) -> Reply {
         let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = channel();
         self.0.pending.lock().unwrap().insert(id, tx);
@@ -180,10 +182,10 @@ impl Engine {
         };
         if let Err(e) = sent {
             self.0.pending.lock().unwrap().remove(&id);
-            return Err(RequestError::Failed(e));
+            return Err(RequestError::Ended(e));
         }
         match rx.recv_timeout(timeout) {
-            Ok(reply) => reply.map_err(RequestError::Failed),
+            Ok(reply) => reply,
             Err(_) => {
                 self.0.pending.lock().unwrap().remove(&id);
                 Err(RequestError::Expired)
@@ -447,7 +449,7 @@ impl Engine {
         *self.0.stdin.lock().unwrap() = None;
         let _ = stdout_thread.join();
         for (_, tx) in self.0.pending.lock().unwrap().drain() {
-            let _ = tx.send(Err("the engine stopped".into()));
+            let _ = tx.send(Err(RequestError::Ended("the engine stopped".into())));
         }
         let status = exited?;
         let exit = describe_exit(&status);
@@ -467,7 +469,7 @@ impl Engine {
         if let Some(id) = msg.get("id").and_then(Value::as_u64) {
             if let Some(tx) = self.0.pending.lock().unwrap().remove(&id) {
                 let reply = match msg.get("error") {
-                    Some(err) => Err(err.get("message").and_then(Value::as_str).unwrap_or("engine error").to_string()),
+                    Some(err) => Err(RequestError::Failed(err.get("message").and_then(Value::as_str).unwrap_or("engine error").to_string())),
                     None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
                 };
                 let _ = tx.send(reply);
@@ -497,6 +499,11 @@ impl Engine {
                 let text = params.get("reason").and_then(Value::as_str).unwrap_or_default().to_string();
                 log!("engine unhealthy: {text}");
                 *fatal.lock().unwrap() = Some(text);
+            }
+            // Spec record.full-session: a session ended, with its file complete.
+            Some("session") => {
+                log!("engine session: {params}");
+                self.0.app.state::<EngineEvents>().session_ended(params);
             }
             Some("fatal") => {
                 let text = params.get("message").and_then(Value::as_str).unwrap_or_default().to_string();

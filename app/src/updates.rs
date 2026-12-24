@@ -187,8 +187,8 @@ async fn download_and_open(app: &AppHandle, began: u32, update: Update) -> Resul
         return Err("the test versions were turned on or off: check again".into());
     }
     let engine = app.state::<Engine>().inner().clone();
-    let stopping = engine.clone();
-    tauri::async_runtime::spawn_blocking(move || stopping.shutdown()).await?;
+    let stopping = app.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::stop_engine(&stopping)).await?;
     log!("updates: engine stopped; running the installer");
     // On success the installer starts and this process exits here.
     update.install(&bytes).map_err(|e| {

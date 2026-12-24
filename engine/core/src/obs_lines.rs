@@ -112,3 +112,44 @@ impl AudioLines {
         }
     }
 }
+
+/// The name the engine gives OBS's MP4 output of the session (spec
+/// record.full-session), which OBS puts in that output's lines.
+pub const SESSION_OUTPUT: &str = "session";
+
+/// What OBS logged about the session's file. Its output says no more than "error"
+/// when a write fails, and nothing at all when the file cannot be opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionLine {
+    /// The output could not open its file.
+    CannotOpen,
+    /// The writer of an MP4 output's file stopped at a failed write, with the C
+    /// runtime's text for the error.
+    WriteFailed(String),
+    /// The output wrote what it had left and closed the file.
+    Complete,
+}
+
+/// The session's event in a line of OBS's MP4 output or of its file's writer, if any:
+/// "[mp4 output: 'session'] Unable to open file '<path>'",
+/// "Error writing to '<path>': No space left on device (0 != 1048576)" (with a line
+/// break at the end), "[mp4 output: 'session'] File output complete. Finalization
+/// took 12 ms.".
+pub fn session_line(line: &str) -> Option<SessionLine> {
+    if let Some(rest) = line.strip_prefix("Error writing to '") {
+        // A path has no "': ": Windows keeps the colon out of file names.
+        let (_, rest) = rest.split_once("': ")?;
+        let (reason, _) = rest.rsplit_once(" (")?;
+        return Some(SessionLine::WriteFailed(reason.to_string()));
+    }
+    let (name, message) = line.strip_prefix("[mp4 output: '")?.split_once("'] ")?;
+    if name != SESSION_OUTPUT {
+        None
+    } else if message.starts_with("Unable to open file ") {
+        Some(SessionLine::CannotOpen)
+    } else if message.starts_with("File output complete.") {
+        Some(SessionLine::Complete)
+    } else {
+        None
+    }
+}

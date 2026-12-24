@@ -1,5 +1,5 @@
-//! The library's shell: laurel_app_core::library::Library (the clips and
-//! screenshots in the capture folder, Recently deleted, trims, thumbnails, tags and
+//! The library's shell: laurel_app_core::library::Library (the clips, screenshots
+//! and sessions in the capture folder, Recently deleted, trims, thumbnails, tags and
 //! the index) with the runtime's FFmpeg, and Windows behind its Desktop trait
 //! (laurel_app_win::WinDesktop) with app.log and the interface's language.
 
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use laurel_app_core::library::tags::{self, CustomTag, NameError, TagError};
 use laurel_app_core::library::Text;
-pub use laurel_app_core::library::{game_name, Library};
+pub use laurel_app_core::library::{game_name, Dirs, Library};
 use laurel_app_core::media::Media;
 use laurel_app_win::WinDesktop;
 use serde_json::{json, Value};
@@ -23,11 +23,11 @@ fn text(text: Text) -> String {
     }
 }
 
-/// The library of the capture folder's clips and screenshots, its index and
+/// The library of the files in the capture folder's `dirs`, its index and
 /// thumbnails in `work_dir`, with FFmpeg's program when found.
-pub fn open(work_dir: &Path, clips_dir: PathBuf, shots_dir: PathBuf, ffmpeg: Option<PathBuf>) -> Result<Library, String> {
+pub fn open(work_dir: &Path, dirs: Dirs, ffmpeg: Option<PathBuf>) -> Result<Library, String> {
     let media = ffmpeg.map(|program| Box::new(crate::media::ffmpeg(program)) as Box<dyn Media>);
-    Library::open(work_dir, clips_dir, shots_dir, media, Box::new(WinDesktop::new(crate::log::line, text)))
+    Library::open(work_dir, dirs, media, Box::new(WinDesktop::new(crate::log::line, text)))
 }
 
 /// The picker's groups and every tag (spec library.tags), in their order: the

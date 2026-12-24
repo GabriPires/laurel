@@ -2,9 +2,9 @@
 
 *[Em português](#privacidade)*
 
-Laurel has no account, no ads and no telemetry of its own. Your clips, your voice and your settings stay on your PC. A few requests do go to the internet while Laurel runs, and this page lists all of them.
+Laurel has no account, no ads and no telemetry of its own. Your clips, your recorded games, your voice and your settings stay on your PC. A few requests do go to the internet while Laurel runs, and this page lists all of them.
 
-Whoever receives a request sees your network address (IP), as on any access to the internet.
+Whoever receives a request sees your network address (IP), as on any access to the internet. To find each address, your PC asks the DNS service set in Windows, as any program does.
 
 ## What goes to the internet
 
@@ -14,7 +14,8 @@ Whoever receives a request sees your network address (IP), as on any access to t
 - **Who receives it:** GitHub, where Laurel is published (`github.com` and `release-assets.githubusercontent.com`).
 - **What it sends:** the request for a small public file that says which version is the newest, and a second one if you get test versions. It carries the name of the updater Laurel uses, `tauri-plugin-updater`, and its version. It does not say which Laurel you have, and nothing in it is about you, your PC or your clips.
 - **If you click Install and restart:** Laurel downloads the installer of the new version from the same place. It never does that by itself.
-- **How to turn it off:** **Settings > About > Check for updates**. After that, Laurel only asks when you click **Check now**.
+- **The certificate check:** before it trusts GitHub's answer, Laurel has Windows check that GitHub's certificates are still valid. When Windows does not have a recent answer, it asks the companies that issued them: today, Sectigo (`ocsp.sectigo.com`) and, for GitHub's file server, Let's Encrypt (`lencr.org`). What we read of the request to Sectigo has only which certificate it is about. The one to Let's Encrypt downloads its list of certificates that are no longer valid; we did not see it happen, because Windows already had the list.
+- **How to turn it off:** **Settings > About > Check for updates**, which also stops the certificate check. After that, Laurel only asks when you click **Check now**.
 
 ### How rare an achievement is: Valve
 
@@ -43,11 +44,11 @@ Laurel's window is drawn by **Microsoft Edge WebView2**, a part of Windows that 
 
 ## What stays on your PC
 
-- **Clips and screenshots,** in the capture folder you chose. Laurel never sends them. They leave your PC only if you share them.
-- **Clips you deleted,** in **Recently deleted**, for the number of days you chose. They wait in a hidden folder called `.deleted`, inside the capture folder.
-- **Laurel's own data,** in `%LOCALAPPDATA%\dev.laurel.app`: your settings, the list of your clips with their tags, the thumbnails, the percentages of the achievements, the logs, and the files of WebView2.
+- **Clips, screenshots and whole sessions,** in the capture folder you chose. Laurel never sends them. They leave your PC only if you share them.
+- **What you deleted,** in **Recently deleted**, for the number of days you chose. It waits in a hidden folder called `.deleted`, inside the capture folder.
+- **Laurel's own data,** in `%LOCALAPPDATA%\dev.laurel.app`: your settings, the list of your clips and sessions with their tags and markers, the thumbnails and the small pictures of the timeline, the percentages of the achievements, the logs, and the files of WebView2.
 
-If you uninstall Laurel, the clips stay, and so do the ones still in `.deleted`: empty **Recently deleted** first if you do not want them. Laurel's own data goes only if you tick the box that deletes it.
+If you uninstall Laurel, the clips, screenshots and sessions stay, and so do the ones still in `.deleted`: empty **Recently deleted** first if you do not want them. Laurel's own data goes only if you tick the box that deletes it.
 
 ## What the logs show
 
@@ -55,16 +56,16 @@ Laurel writes down what it does, to help find a problem. The logs stay on your P
 
 **What the .zip has:**
 
-- what Laurel and its recording engine did, with the time of each line: the last five sessions, and sometimes older ones;
+- what Laurel and its recording engine did, with the time of each line: the last five times Laurel was open, and sometimes older ones;
 - the versions of Laurel and Windows;
 - your hardware: processor, memory, graphics card, monitors, the names of your microphones and speakers, and which keyboard or mouse pressed a hotkey (its model number or, when Laurel does not find one, the address Windows uses for the device, which can include its Bluetooth address);
 - the name of your antivirus and your firewall, which the recording engine notes when it starts;
 - your Laurel settings, with the games you added or ignored;
 - the games you played while Laurel was open, when each one opened and closed, its folder and the title of its window;
-- the names of your clip files, and the Steam achievements you unlocked;
+- the names of the files of your clips, screenshots and sessions, how long each session was, the moment of each marker in it, and the Steam achievements you unlocked;
 - in some cases, the path of another program, such as one that was in full screen when a clip could not be saved, and of files that your game stores keep about the games they installed.
 
-**What the .zip does not have:** clips, screenshots, sound, passwords, your Steam account, or what you type, other than Laurel's own hotkeys.
+**What the .zip does not have:** clips, screenshots, sessions, sound, passwords, your Steam account, or what you type, other than Laurel's own hotkeys.
 
 **What it hides:** the name of your Windows account, in the path of your user folder. Your name stays if that folder has another name, which can happen when the account was renamed, and if it is somewhere else, such as in the name of a microphone or of a folder you made.
 
@@ -72,7 +73,7 @@ The files are plain text: you can open the `.zip` and read all of it before you 
 
 ## This page
 
-It was checked on 2026-12-16, in the code and in a running Laurel, with WebView2 159. If Laurel starts to make another request, this page changes with it.
+It was checked on 2026-12-23, in the code and in a running Laurel 1.1.0-rc.1, with WebView2 159. If Laurel starts to make another request, this page changes with it.
 
 ---
 
@@ -80,9 +81,9 @@ It was checked on 2026-12-16, in the code and in a running Laurel, with WebView2
 
 *[In English](#privacy)*
 
-O Laurel não tem conta, não tem anúncios e não tem telemetria própria. Seus clipes, sua voz e suas configurações ficam no seu PC. Algumas consultas vão para a internet enquanto o Laurel roda, e esta página lista todas.
+O Laurel não tem conta, não tem anúncios e não tem telemetria própria. Seus clipes, seus jogos gravados, sua voz e suas configurações ficam no seu PC. Algumas consultas vão para a internet enquanto o Laurel roda, e esta página lista todas.
 
-Quem recebe uma consulta vê o seu endereço de rede (IP), como em qualquer acesso à internet.
+Quem recebe uma consulta vê o seu endereço de rede (IP), como em qualquer acesso à internet. Para achar cada endereço, o seu PC pergunta ao serviço de DNS definido no Windows, como faz com qualquer programa.
 
 ## O que vai para a internet
 
@@ -92,7 +93,8 @@ Quem recebe uma consulta vê o seu endereço de rede (IP), como em qualquer aces
 - **Quem recebe:** o GitHub, onde o Laurel é publicado (`github.com` e `release-assets.githubusercontent.com`).
 - **O que vai:** o pedido de um arquivo público pequeno, que diz qual é a versão mais nova, e de um segundo, se você recebe versões de teste. Ele leva o nome do atualizador que o Laurel usa, `tauri-plugin-updater`, e a versão dele. Não diz qual Laurel você tem, e nada nele é sobre você, seu PC ou seus clipes.
 - **Se você clicar em Instalar e reiniciar:** o Laurel baixa o instalador da versão nova do mesmo lugar. Ele nunca faz isso sozinho.
-- **Como desligar:** **Configurações > Sobre > Verificar atualizações**. Depois disso, o Laurel só consulta quando você clica em **Verificar agora**.
+- **A conferência do certificado:** antes de confiar na resposta do GitHub, o Laurel faz o Windows conferir se os certificados do GitHub ainda valem. Quando o Windows não tem uma resposta recente, ele pergunta às empresas que os emitiram: hoje, a Sectigo (`ocsp.sectigo.com`) e, para o servidor de arquivos do GitHub, a Let's Encrypt (`lencr.org`). O que lemos da consulta à Sectigo tem só de qual certificado se trata. A consulta à Let's Encrypt baixa a lista dela de certificados que não valem mais; não a vimos acontecer, porque o Windows já tinha a lista.
+- **Como desligar:** **Configurações > Sobre > Verificar atualizações**, o que também para a conferência do certificado. Depois disso, o Laurel só consulta quando você clica em **Verificar agora**.
 
 ### A raridade de uma conquista: Valve
 
@@ -121,11 +123,11 @@ A janela do Laurel é desenhada pelo **Microsoft Edge WebView2**, uma parte do W
 
 ## O que fica no seu PC
 
-- **Os clipes e as capturas de tela,** na pasta de captura que você escolheu. O Laurel nunca os envia. Eles só saem do seu PC se você os compartilhar.
-- **Os clipes que você excluiu,** em **Excluídos recentemente**, pelo número de dias que você escolheu. Eles esperam numa pasta oculta chamada `.deleted`, dentro da pasta de captura.
-- **Os dados do próprio Laurel,** em `%LOCALAPPDATA%\dev.laurel.app`: suas configurações, a lista dos seus clipes com as etiquetas, as miniaturas, as porcentagens das conquistas, os logs e os arquivos do WebView2.
+- **Os clipes, as capturas de tela e as sessões inteiras,** na pasta de captura que você escolheu. O Laurel nunca os envia. Eles só saem do seu PC se você os compartilhar.
+- **O que você excluiu,** em **Excluídos recentemente**, pelo número de dias que você escolheu. Fica numa pasta oculta chamada `.deleted`, dentro da pasta de captura.
+- **Os dados do próprio Laurel,** em `%LOCALAPPDATA%\dev.laurel.app`: suas configurações, a lista dos seus clipes e das suas sessões, com as etiquetas e os marcadores, as miniaturas e as imagens pequenas da linha do tempo, as porcentagens das conquistas, os logs e os arquivos do WebView2.
 
-Se você desinstalar o Laurel, os clipes ficam, inclusive os que ainda estão na `.deleted`: esvazie **Excluídos recentemente** antes, se não os quiser. Os dados do próprio Laurel só saem se você marcar a caixa que os apaga.
+Se você desinstalar o Laurel, os clipes, as capturas de tela e as sessões ficam, inclusive os que ainda estão na `.deleted`: esvazie **Excluídos recentemente** antes, se não os quiser. Os dados do próprio Laurel só saem se você marcar a caixa que os apaga.
 
 ## O que os logs mostram
 
@@ -133,16 +135,16 @@ O Laurel anota o que faz, para ajudar a achar um problema. Os logs ficam no seu 
 
 **O que o .zip tem:**
 
-- o que o Laurel e o motor de gravação fizeram, com a hora de cada linha: as últimas cinco sessões e, às vezes, outras mais antigas;
+- o que o Laurel e o motor de gravação fizeram, com a hora de cada linha: as últimas cinco vezes em que o Laurel esteve aberto e, às vezes, outras mais antigas;
 - as versões do Laurel e do Windows;
 - seu hardware: processador, memória, placa de vídeo, monitores, os nomes dos seus microfones e alto-falantes e qual teclado ou mouse acionou um atalho (o número do modelo ou, quando o Laurel não acha um, o endereço que o Windows usa para o aparelho, que pode incluir o endereço Bluetooth dele);
 - o nome do seu antivírus e do seu firewall, que o motor de gravação anota ao iniciar;
 - suas configurações do Laurel, com os jogos que você adicionou ou ignorou;
 - os jogos que você jogou com o Laurel aberto, quando cada um abriu e fechou, a pasta dele e o título da janela;
-- os nomes dos arquivos dos seus clipes e as conquistas da Steam que você desbloqueou;
+- os nomes dos arquivos dos seus clipes, das suas capturas de tela e das suas sessões, quanto durou cada sessão, o momento de cada marcador dela e as conquistas da Steam que você desbloqueou;
 - em alguns casos, o caminho de outro programa, como um que estava em tela cheia quando um clipe não pôde ser salvo, e de arquivos que as suas lojas de jogos guardam sobre os jogos instalados.
 
-**O que o .zip não tem:** clipes, capturas de tela, som, senhas, a sua conta da Steam ou o que você digita, fora os atalhos do próprio Laurel.
+**O que o .zip não tem:** clipes, capturas de tela, sessões, som, senhas, a sua conta da Steam ou o que você digita, fora os atalhos do próprio Laurel.
 
 **O que ele esconde:** o nome da sua conta do Windows, no caminho da sua pasta de usuário. O seu nome fica se essa pasta tem outro nome, o que pode acontecer quando a conta foi renomeada, e se ele aparece em outro lugar, como no nome de um microfone ou de uma pasta que você criou.
 
@@ -150,4 +152,4 @@ Os arquivos são texto simples: você pode abrir o `.zip` e ler tudo antes de en
 
 ## Esta página
 
-Foi conferida em 2026-12-16, no código e num Laurel em execução, com o WebView2 159. Se o Laurel passar a fazer outra consulta, esta página muda junto.
+Foi conferida em 2026-12-23, no código e num Laurel 1.1.0-rc.1 em execução, com o WebView2 159. Se o Laurel passar a fazer outra consulta, esta página muda junto.

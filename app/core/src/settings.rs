@@ -2,16 +2,17 @@
 //! (overlay.in-game, alerts.sound), storage (storage.location, storage.limits), the
 //! first-run startup question (app.startup), the games the user added or ignored
 //! (game.manual-add), the hotkeys (clip.hotkeys), recording on or off
-//! (record.toggle), the mouse cursor (capture.cursor), screen recording
+//! (record.toggle), clips only or whole sessions (record.full-session, clips by
+//! default), the mouse cursor (capture.cursor), screen recording
 //! (capture.screen, off by default per D13), the video and the clip length
 //! (quality.encoding, record.replay-buffer), and what the clips' main audio track
 //! mixes (audio.separate-tracks), the microphone switch and device (audio.mic),
 //! the microphone's noise suppression (audio.mic-processing, off by default),
 //! whether Laurel checks for updates (stage 6 plan) and whether it offers test
-//! versions too (app.updates, off by default), the interface language, how long
-//! deleted items wait in Recently deleted (library.trash), and the automatic clips
-//! of Steam achievements (autoclip.steam-achievements). Missing or invalid fields
-//! fall back to the defaults.
+//! versions too (app.updates, off by default), the interface language, whether the
+//! interface moves (app.animations), how long deleted items wait in Recently deleted
+//! (library.trash), and the automatic clips of Steam achievements
+//! (autoclip.steam-achievements). Missing or invalid fields fall back to the defaults.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -32,9 +33,13 @@ pub struct Settings {
     pub folder: String,
     /// File name pattern with the fields {game}, {date} and {time}.
     pub naming: String,
+    /// The size limit of the clips and screenshots.
     pub limit_enabled: bool,
     pub limit_gb: u32,
-    /// Removed files go to the Recycle Bin instead of being deleted.
+    /// The size limit of the sessions, which count in no other.
+    pub session_limit_enabled: bool,
+    pub session_limit_gb: u32,
+    /// Removed files go to the Recycle Bin instead of being deleted, but the sessions.
     pub recycle: bool,
     /// Recording pauses below this much free space on the capture drive.
     pub min_free_gb: u32,
@@ -50,6 +55,9 @@ pub struct Settings {
     /// Empty when not set.
     pub hotkey_toggle: String,
     pub recording_enabled: bool,
+    /// What is recorded of a game (spec record.full-session): "clips", its last
+    /// seconds, or "session", all of it.
+    pub recording_mode: String,
     pub show_cursor: bool,
     pub screen_recording: bool,
     /// monitor_capture device id; empty for the primary monitor.
@@ -85,6 +93,9 @@ pub struct Settings {
     pub test_versions: bool,
     /// system, en or pt-BR (see i18n.rs).
     pub language: String,
+    /// Movement in Laurel's windows, the notices over games too (spec app.animations);
+    /// without it when Windows has its own animation effects off.
+    pub animations: bool,
     /// Automatic clips (autoclip.steam-achievements): the main switch, the Steam
     /// achievements group and its three events (any, under 10%, under 5% of the
     /// players), the Steam games left out, and the auto-clip sound.
@@ -100,6 +111,8 @@ pub struct Settings {
 pub const DEFAULT_NAMING: &str = "{game} {date} {time}";
 pub const DEFAULT_HOTKEY_CLIP: &str = "F8";
 pub const DEFAULT_HOTKEY_SCREENSHOT: &str = "Shift+F8";
+/// The `recording_mode` that records whole sessions.
+const SESSION_MODE: &str = "session";
 /// The choices for `deleted_days`, decided by the owner on 2026-10-25.
 pub const DELETED_DAYS: [u32; 4] = [1, 7, 15, 30];
 /// The values of the language setting; "system" follows Windows (the app's i18n.rs).
@@ -117,6 +130,8 @@ impl Default for Settings {
             naming: DEFAULT_NAMING.into(),
             limit_enabled: true,
             limit_gb: 50,
+            session_limit_enabled: true,
+            session_limit_gb: 50,
             recycle: true,
             min_free_gb: 2,
             deleted_days: 7,
@@ -127,6 +142,7 @@ impl Default for Settings {
             hotkey_screenshot: DEFAULT_HOTKEY_SCREENSHOT.into(),
             hotkey_toggle: String::new(),
             recording_enabled: true,
+            recording_mode: "clips".into(),
             show_cursor: true,
             screen_recording: false,
             screen_monitor: String::new(),
@@ -146,6 +162,7 @@ impl Default for Settings {
             check_updates: true,
             test_versions: false,
             language: "system".into(),
+            animations: true,
             auto_clip: true,
             steam_achievements: true,
             steam_any: false,
@@ -185,6 +202,8 @@ impl Settings {
             naming: Some(text("naming", &d.naming)).filter(|s| !s.is_empty()).unwrap_or(d.naming),
             limit_enabled: flag("limitEnabled", d.limit_enabled),
             limit_gb: number("limitGb", d.limit_gb, 100_000).max(1),
+            session_limit_enabled: flag("sessionLimitEnabled", d.session_limit_enabled),
+            session_limit_gb: number("sessionLimitGb", d.session_limit_gb, 100_000).max(1),
             recycle: flag("recycle", d.recycle),
             min_free_gb: number("minFreeGb", d.min_free_gb, 1000),
             deleted_days: Some(number("deletedDays", d.deleted_days, 30)).filter(|n| DELETED_DAYS.contains(n)).unwrap_or(d.deleted_days),
@@ -195,6 +214,7 @@ impl Settings {
             hotkey_screenshot,
             hotkey_toggle,
             recording_enabled: flag("recordingEnabled", d.recording_enabled),
+            recording_mode: choice("recordingMode", &["clips", SESSION_MODE], &d.recording_mode),
             show_cursor: flag("showCursor", d.show_cursor),
             screen_recording: flag("screenRecording", d.screen_recording),
             screen_monitor: text("screenMonitor", &d.screen_monitor),
@@ -214,6 +234,7 @@ impl Settings {
             check_updates: flag("checkUpdates", d.check_updates),
             test_versions: flag("testVersions", d.test_versions),
             language: choice("language", LANGUAGES, &d.language),
+            animations: flag("animations", d.animations),
             auto_clip: flag("autoClip", d.auto_clip),
             steam_achievements: flag("steamAchievements", d.steam_achievements),
             steam_any: flag("steamAny", d.steam_any),
@@ -228,6 +249,17 @@ impl Settings {
     /// The user's own game lists, for the game classification.
     pub fn user_games(&self) -> UserGames<'_> {
         UserGames { custom: &self.custom_games, ignored: &self.ignored_games }
+    }
+
+    /// Whether whole sessions of the games are recorded (spec record.full-session).
+    pub fn records_sessions(&self) -> bool {
+        self.recording_mode == SESSION_MODE
+    }
+
+    /// About how many bytes an hour of a session takes: its video's, which are nearly
+    /// all of them.
+    pub fn session_bytes_per_hour(&self) -> u64 {
+        u64::from(self.video_bitrate) * 1000 / 8 * 3600
     }
 
     /// Whether the video or the clip length differ: the engine restarts with them.
@@ -245,6 +277,8 @@ impl Settings {
             "naming": self.naming,
             "limitEnabled": self.limit_enabled,
             "limitGb": self.limit_gb,
+            "sessionLimitEnabled": self.session_limit_enabled,
+            "sessionLimitGb": self.session_limit_gb,
             "recycle": self.recycle,
             "minFreeGb": self.min_free_gb,
             "deletedDays": self.deleted_days,
@@ -255,6 +289,7 @@ impl Settings {
             "hotkeyScreenshot": self.hotkey_screenshot,
             "hotkeyToggle": self.hotkey_toggle,
             "recordingEnabled": self.recording_enabled,
+            "recordingMode": self.recording_mode,
             "showCursor": self.show_cursor,
             "screenRecording": self.screen_recording,
             "screenMonitor": self.screen_monitor,
@@ -274,6 +309,7 @@ impl Settings {
             "checkUpdates": self.check_updates,
             "testVersions": self.test_versions,
             "language": self.language,
+            "animations": self.animations,
             "autoClip": self.auto_clip,
             "steamAchievements": self.steam_achievements,
             "steamAny": self.steam_any,

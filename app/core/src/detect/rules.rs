@@ -1,11 +1,11 @@
 //! The rules of game detection, with no input or output of their own (sans-IO):
 //! which game is the current one, when it counts as closed, when another game takes
 //! the capture, the target the engine should have, when the hook is checked, when
-//! the game's window is recorded instead, the hook retries and the game that runs
-//! as administrator. What Windows and the engine show comes in as observations,
-//! with the instant; what should happen next goes out as [`Command`]s, which the
-//! orchestration ([`super::Detector`]) carries out, giving the engine's answers
-//! back here.
+//! the game's window is recorded instead, the hook retries, the game that runs as
+//! administrator, and the sessions of the games (spec record.full-session). What
+//! Windows and the engine show comes in as observations, with the instant; what
+//! should happen next goes out as [`Command`]s, which the orchestration
+//! ([`super::Detector`]) carries out, giving the engine's answers back here.
 
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,17 @@ impl Screen {
     fn target(&self) -> String {
         format!("monitor-id:{}", self.monitor)
     }
+}
+
+/// What the settings ask to be recorded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choices {
+    /// Recording turned on by the user (spec record.toggle).
+    pub enabled: bool,
+    pub screen: Option<Screen>,
+    /// Whole sessions of the games are recorded (spec record.full-session), instead
+    /// of their last seconds.
+    pub sessions: bool,
 }
 
 /// A top-level window a player could be looking at.
@@ -176,6 +187,13 @@ pub enum Command {
     Apply,
     /// Tell the player the game is recorded, with the length of the replay buffer.
     AnnounceGame { game: String },
+    /// Tell the player the game's session is recorded, unless it could not start.
+    AnnounceSession { game: String },
+    /// The game's session could not start, or ended by an error.
+    AnnounceSessionFailed { game: String },
+    /// The engine died during the game's session: tell the player that another one is
+    /// recorded, unless it could not start.
+    AnnounceSessionInterrupted { game: String },
     /// Tell the player the screen is recorded, with the length of the replay buffer.
     AnnounceScreen,
     /// The game's hook did not start, so its window is recorded.
@@ -242,8 +260,27 @@ struct TargetGame {
     pid: u32,
 }
 
+/// A game whose session failed since it was opened.
+#[derive(Clone, Debug, PartialEq)]
+struct FailedSession {
+    key: String,
+    pid: u32,
+    /// Only its clips are recorded until it closes. Otherwise its engine died during the
+    /// session, for the first time, and it has another one.
+    clips_only: bool,
+}
+
+/// A session the engine was asked to record and whose end it has not told.
+#[derive(Clone, Debug, PartialEq)]
+struct Session {
+    path: String,
+    game: GameId,
+    /// Whether it is being recorded, and not told to stop.
+    recording: bool,
+}
+
 /// What [`Detection::apply`] asks of the engine: the target and recording state
-/// wanted, and those the engine has.
+/// wanted, those the engine has, and the sessions to end and to start.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Apply {
     pub target: String,
@@ -252,6 +289,9 @@ pub struct Apply {
     pub have_recording: bool,
     /// The game whose window the target names, if it names one.
     game: Option<TargetGame>,
+    stop_session: bool,
+    /// The game whose session starts, in a new file.
+    pub start_session: Option<GameId>,
 }
 
 impl Apply {
@@ -263,16 +303,37 @@ impl Apply {
         self.recording != self.have_recording
     }
 
-    /// The requests to send, in order.
+    /// The requests to send, in order: a session ends before the capture moves, so
+    /// that its file has nothing of what comes next, and one starts before the replay
+    /// buffer stops, which goes on if the session is refused.
     pub fn changes(&self) -> Vec<Change> {
-        [(Change::Target, self.changes_target()), (Change::Recording, self.changes_recording())].into_iter().filter(|(_, needed)| *needed).map(|(change, _)| change).collect()
+        let needed = [
+            (Change::StopSession, self.stop_session),
+            (Change::Target, self.changes_target()),
+            (Change::StartSession, self.start_session.is_some()),
+            (Change::Recording, self.changes_recording()),
+        ];
+        needed.into_iter().filter(|(_, needed)| *needed).map(|(change, _)| change).collect()
     }
 }
 
-/// A request of an [`Apply`]: the capture target or the recording state.
+/// What the engine says it has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineStatus {
+    pub target: String,
+    /// Whether the replay buffer runs.
+    pub recording: bool,
+    /// The file of the session being recorded, and not told to stop.
+    pub session: Option<String>,
+}
+
+/// A request of an [`Apply`]: the end of a session, the capture target, the start of
+/// a session, or the replay buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
+    StopSession,
     Target,
+    StartSession,
     Recording,
 }
 
@@ -326,13 +387,23 @@ pub struct Detection {
     /// The tries of the fallback game's hook.
     retry: Option<Retry>,
     screen: Option<Screen>,
+    /// Whole sessions of the games are recorded, instead of their last seconds.
+    sessions: bool,
+    /// The sessions whose end the engine has not told: the one being recorded, and
+    /// those told to stop that still complete their file.
+    unended: Vec<Session>,
+    /// The games whose session could not start or ended by an error, until each closes.
+    session_failed: Vec<FailedSession>,
+    /// Whether a scan has looked for games since detection was turned on.
+    scanned: bool,
 }
 
 impl Detection {
-    /// In `mode`, with recording on or off and the screen option as the settings
-    /// have them, and an engine started with [`Detection::engine_args`].
-    pub fn new(mode: Mode, enabled: bool, screen: Option<Screen>, config: Config) -> Detection {
-        let mut detection = Detection { config, mode, enabled, current: None, missing: 0, focus: None, disk_paused: false, applied: None, unanswered: None, screen_told: false, moved: None, kept: None, capture_started: None, hook_checked: None, needs_admin: None, parked: None, fallback: None, retry: None, screen };
+    /// In `mode`, with the settings' choices and an engine started with
+    /// [`Detection::engine_args`].
+    pub fn new(mode: Mode, choices: Choices, config: Config) -> Detection {
+        let Choices { enabled, screen, sessions } = choices;
+        let mut detection = Detection { config, mode, enabled, current: None, missing: 0, focus: None, disk_paused: false, applied: None, unanswered: None, screen_told: false, moved: None, kept: None, capture_started: None, hook_checked: None, needs_admin: None, parked: None, fallback: None, retry: None, screen, sessions, unended: Vec::new(), session_failed: Vec::new(), scanned: false };
         detection.engine_started();
         detection
     }
@@ -366,7 +437,8 @@ impl Detection {
         }
     }
 
-    /// The capture target and recording state the engine should have.
+    /// The capture target the engine should have, and whether its replay buffer
+    /// should run, which it does not during a game's session.
     pub fn wanted(&self) -> (String, bool) {
         if !self.enabled {
             return ("none".into(), false);
@@ -374,25 +446,43 @@ impl Detection {
         let paused = self.disk_paused;
         match &self.mode {
             Mode::Fixed(target) => (target.clone(), !paused),
-            Mode::Detect => {
-                let game = self.current.as_ref().filter(|_| self.screen.as_ref().is_none_or(|screen| screen.switch_to_games));
-                match (game, &self.screen) {
-                    // A29: nothing can be recorded of a parked game; the screen, when the
-                    // player records it without a game.
-                    (Some(game), Some(screen)) if self.parked == Some(game.pid) => (screen.target(), !paused),
-                    (Some(game), None) if self.parked == Some(game.pid) => ("none".into(), false),
-                    (Some(game), _) if game.capture == Capture::Window || self.fallback.as_deref() == Some(game.id.key.as_str()) => (format!("window:{}", game.spec()), !paused),
-                    (Some(game), _) => (format!("game:{}", game.spec()), !paused),
-                    (None, Some(screen)) => (screen.target(), !paused),
-                    (None, None) => ("none".into(), false),
+            Mode::Detect => match (self.captured_game(), &self.screen) {
+                (Some(game), _) => {
+                    let by_window = game.capture == Capture::Window || self.fallback.as_deref() == Some(game.id.key.as_str());
+                    (format!("{}:{}", if by_window { "window" } else { "game" }, game.spec()), !paused && self.session_game().is_none())
                 }
-            }
+                (None, Some(screen)) => (screen.target(), !paused),
+                (None, None) => ("none".into(), false),
+            },
         }
+    }
+
+    /// The current game, when it is what the engine should capture. A29: nothing can
+    /// be recorded of a parked game; the screen is, when the player records it without
+    /// a game.
+    fn captured_game(&self) -> Option<&Active> {
+        let games = self.enabled && self.mode == Mode::Detect && self.screen.as_ref().is_none_or(|screen| screen.switch_to_games);
+        self.current.as_ref().filter(|game| games && self.parked != Some(game.pid))
+    }
+
+    /// The game whose session should be recorded (spec record.full-session), if any:
+    /// never the screen's, nor that of a game not hooked that may run as administrator,
+    /// whose image cannot be recorded.
+    fn session_game(&self) -> Option<&Active> {
+        self.captured_game().filter(|game| {
+            let clips_only = self.session_failed.iter().any(|failed| failed.key == game.id.key && failed.clips_only) || self.needs_admin.as_ref() == Some(&game.id.key);
+            self.sessions && !self.disk_paused && !clips_only
+        })
     }
 
     /// Whether the replay buffer should be running.
     pub fn recording(&self) -> bool {
         self.wanted().1
+    }
+
+    /// Whether a game's session should be being recorded.
+    pub fn records_session(&self) -> bool {
+        self.session_game().is_some()
     }
 
     /// Whether the current game's hook was checked (see hook_check).
@@ -408,12 +498,13 @@ impl Detection {
 
     /// What the interface shows.
     pub fn snapshot(&self) -> Value {
-        let (target, recording) = self.wanted();
+        let (target, replay) = self.wanted();
         json!({
             "mode": if self.mode == Mode::Detect { "detect" } else { "fixed" },
             "enabled": self.enabled,
             "game": self.current.as_ref().map(Active::to_json),
-            "recording": recording,
+            "recording": replay || self.records_session(),
+            "session": self.records_session(),
             "needsAdmin": self.needs_admin.is_some(),
             "capture": capture_kind(&target),
             "screen": self.screen.is_some(),
@@ -425,6 +516,7 @@ impl Detection {
         self.mode = mode;
         self.current = None;
         self.missing = 0;
+        self.scanned = false;
     }
 
     /// Turns recording on or off (spec record.toggle). Off releases the capture and
@@ -446,6 +538,18 @@ impl Detection {
         changed
     }
 
+    /// Whole sessions of the games, or their last seconds (spec record.full-session);
+    /// whether it changed. A game whose session failed gets another when the player
+    /// asks for them again.
+    pub fn set_sessions(&mut self, sessions: bool) -> bool {
+        let changed = self.sessions != sessions;
+        self.sessions = sessions;
+        if changed {
+            self.session_failed.clear();
+        }
+        changed
+    }
+
     /// The capture drive is almost full, or no longer (spec storage.limits).
     pub fn set_disk_paused(&mut self, paused: bool) {
         self.disk_paused = paused;
@@ -458,8 +562,13 @@ impl Detection {
         self.screen_told = capture_kind(&self.initial().0) == "screen";
     }
 
-    /// The engine (re)started with the options of `engine_args`.
-    pub fn engine_ready(&mut self, now: Instant) {
+    /// The engine (re)started with the options of `engine_args`. An engine that ended
+    /// in order told the end of its session: one whose end was not told ended with it,
+    /// and the game has another session. When that one ends with its engine too, the
+    /// sessions may be what brings the engine down: the game has its clips instead.
+    pub fn engine_ready(&mut self, now: Instant) -> Vec<Command> {
+        let interrupted = std::mem::take(&mut self.unended).into_iter().find(|session| session.recording);
+        let commands = interrupted.map_or_else(|| vec![Command::Apply], |session| self.engine_died_in_session(&session.game));
         self.engine_started();
         // A26: the new engine hooks the game anew, so its hook is checked again
         // (a game hooked before a restart could stay without image); the
@@ -469,6 +578,50 @@ impl Detection {
         if let Some(retry) = self.retry.as_mut() {
             *retry = Retry { next: now, until: None, ..*retry };
         }
+        commands
+    }
+
+    /// The engine failed too many times and is not started again by itself: the sessions
+    /// whose end it did not tell ended with it.
+    pub fn engine_failed(&mut self) {
+        self.unended.clear();
+    }
+
+    /// The engine died during the session of `game`.
+    fn engine_died_in_session(&mut self, game: &GameId) -> Vec<Command> {
+        let line = ended_by_error(game, "the engine ended");
+        if self.session_failed.iter().any(|failed| failed.key == game.key) {
+            return self.clips_until_closed(game, line);
+        }
+        if !self.session_fails(game, false) || !self.records_session() {
+            return vec![Command::Log(line), Command::Apply];
+        }
+        vec![Command::Log(format!("{line}; another one starts")), Command::Apply, Command::AnnounceSessionInterrupted { game: game.name.clone() }]
+    }
+
+    /// The session of `game` ended by an error.
+    fn session_lost(&mut self, game: &GameId, why: &str) -> Vec<Command> {
+        self.clips_until_closed(game, ended_by_error(game, why))
+    }
+
+    /// Remembers, until the game closes, that its session failed; whether it is still the
+    /// current one.
+    fn session_fails(&mut self, game: &GameId, clips_only: bool) -> bool {
+        let Some(current) = self.current.as_ref().filter(|current| current.id.key == game.key) else { return false };
+        self.session_failed.retain(|failed| failed.key != game.key);
+        self.session_failed.push(FailedSession { key: game.key.clone(), pid: current.pid, clips_only });
+        true
+    }
+
+    /// The game's session failed: the player is told, and its clips are recorded until
+    /// it closes. When they are not (another game is the current one, or recording was
+    /// turned off, meanwhile), it only leaves its line.
+    fn clips_until_closed(&mut self, game: &GameId, line: String) -> Vec<Command> {
+        if !self.session_fails(game, true) || !self.recording() {
+            return vec![Command::Log(line), Command::Apply];
+        }
+        let line = format!("{line}; its clips are recorded until it closes");
+        vec![Command::Log(line), Command::Apply, Command::GameState, Command::AnnounceSessionFailed { game: game.name.clone() }]
     }
 
     /// Starts the next try of the fallback game's hook now (self-test).
@@ -483,6 +636,7 @@ impl Detection {
         if self.mode != Mode::Detect {
             return Vec::new();
         }
+        self.scanned = true;
         let Scan { games: found, foreground, current_window } = scan;
         let mut renamed = false;
         let mut ended = None;
@@ -493,6 +647,9 @@ impl Detection {
                     self.missing = 0;
                     // The player renamed the game (A27): the app shows the new name.
                     renamed = same.id.name != current.id.name;
+                    for session in self.unended.iter_mut().filter(|session| session.game.key == same.id.key) {
+                        session.game.name = same.id.name.clone();
+                    }
                     self.current = Some(same.clone());
                 }
                 // Minimized (or hidden) is not closed: the window is still there,
@@ -503,6 +660,7 @@ impl Detection {
                     if self.missing >= MISSING_SCANS {
                         ended = self.current.take();
                         self.missing = 0;
+                        self.session_failed.retain(|failed| failed.key != current.id.key);
                     }
                 }
             }
@@ -568,6 +726,16 @@ impl Detection {
             }
             None => self.moved = None,
         }
+        // A game's session failed for as long as the game is open: one that closed
+        // while another game was the current one is back in another process.
+        if let Some(game) = &self.current {
+            if started.is_some() {
+                self.session_failed.retain(|failed| failed.key != game.id.key || failed.pid == game.pid);
+            }
+            for failed in self.session_failed.iter_mut().filter(|failed| failed.key == game.id.key) {
+                failed.pid = game.pid;
+            }
+        }
         if ended.is_some() || started.is_some() {
             self.hook_checked = None;
             self.needs_admin = None;
@@ -601,8 +769,10 @@ impl Detection {
         }
         if started.is_some() || ended.is_some() {
             commands.extend([Command::Apply, Command::GameState]);
-            if let Some(game) = started.filter(|_| self.recording()) {
-                commands.push(Command::AnnounceGame { game: game.id.name });
+            match started {
+                Some(game) if self.records_session() => commands.push(Command::AnnounceSession { game: game.id.name }),
+                Some(game) if self.recording() => commands.push(Command::AnnounceGame { game: game.id.name }),
+                _ => {}
             }
         }
         if let Some(game) = moved {
@@ -689,6 +859,7 @@ impl Detection {
         // Checked again after the game moved to another process (see answer_moved): that
         // process decides, and the notice is not shown a second time.
         let notified = self.needs_admin.is_some();
+        let had_session = self.records_session();
         self.needs_admin = needs_admin.then(|| game.id.key.clone());
         // A29: a process known to run as administrator cannot be opened by this
         // Laurel; OBS would try every 2 s for as long as the game runs.
@@ -701,12 +872,18 @@ impl Detection {
             self.retry = Some(Retry::after_fallback(now));
         }
         if hooked {
-            return vec![Command::Log(format!("capture: {} hooked (checked {} s after the capture started)", game.id.name, capturing.as_secs()))];
+            let mut commands = vec![Command::Log(format!("capture: {} hooked (checked {} s after the capture started)", game.id.name, capturing.as_secs()))];
+            if notified {
+                commands.extend([Command::Apply, Command::GameState]);
+            }
+            return commands;
         }
         let mut commands = vec![Command::Log(format!("capture: {} not hooked after {} s of capture; process elevated: {elevated:?}; Laurel elevated: {}", game.id.name, capturing.as_secs(), self.config.elevated))];
         if needs_admin {
             if parked {
                 commands.push(Command::Log(format!("capture: {} runs as administrator: its capture waits until Laurel runs as administrator, the game closes or its window moves to another process", game.id.name)));
+            }
+            if parked || had_session {
                 commands.push(Command::Apply);
             }
             commands.push(Command::GameState);
@@ -795,15 +972,92 @@ impl Detection {
     /// What the engine needs to be told to reach the wanted target and recording
     /// state, if anything: the engine has what it was last known to have or, after
     /// it started, what it started with. Nothing while what it has is not known
-    /// ([`Detection::engine_unknown`]).
+    /// ([`Detection::engine_unknown`]). A target it took before it refused the rest is
+    /// given with nothing left to send, for [`Detection::applied`] to start its hook
+    /// deadlines.
     pub fn apply(&self) -> Option<Apply> {
         let (target, recording) = self.wanted();
-        if self.engine_unknown() || self.applied.as_ref().is_some_and(|have| have.target == target && have.recording == recording) {
+        let (stop_session, start_session) = self.session_changes();
+        let same = self.applied.as_ref().is_some_and(|have| have.target == target && have.recording == recording) && self.capture_started.is_some() && !stop_session && start_session.is_none();
+        if self.engine_unknown() || same {
             return None;
         }
         let (have_target, have_recording) = self.applied.as_ref().map_or_else(|| self.initial(), |have| (have.target.clone(), have.recording));
         let game = self.named_by(&target);
-        Some(Apply { target, recording, have_target, have_recording, game })
+        Some(Apply { target, recording, have_target, have_recording, game, stop_session, start_session })
+    }
+
+    /// Whether the session being recorded has to end, and the game whose session has
+    /// to start.
+    fn session_changes(&self) -> (bool, Option<GameId>) {
+        let has = self.unended.iter().find(|session| session.recording);
+        match (has, self.session_game()) {
+            (Some(session), Some(game)) if session.game.key == game.id.key => (false, None),
+            (has, game) => (has.is_some(), game.map(|game| game.id.clone())),
+        }
+    }
+
+    /// The engine is about to be asked for the session of `game` in the file `path`:
+    /// it can end, by an error, before the answer is known. A file that is new again is
+    /// of a session that never started.
+    pub fn starting_session(&mut self, path: &str, game: &GameId) {
+        self.unended.retain(|session| session.path != path);
+        self.unended.push(Session { path: path.into(), game: game.clone(), recording: true });
+    }
+
+    /// The engine records the session in the file `path`.
+    pub fn session_started(&self, path: &str) -> Vec<Command> {
+        let game = self.unended.iter().find(|session| session.path == path).map(|session| &session.game.name);
+        game.map(|game| Command::Log(format!("session: recording {game} to {path}"))).into_iter().collect()
+    }
+
+    /// The engine refused the session in the file `path`, and why.
+    pub fn session_refused(&mut self, path: &str, why: &str) -> Vec<Command> {
+        let Some(session) = self.take_session(path) else { return Vec::new() };
+        self.clips_until_closed(&session.game, format!("session: {} is not recorded: {why}", session.game.name))
+    }
+
+    /// The engine ended before it was asked for the session in the file `path`: the
+    /// next one is asked for another.
+    pub fn session_not_asked(&mut self, path: &str) {
+        self.take_session(path);
+    }
+
+    /// The engine told that the session in the file `path` ended, with its file
+    /// complete, and the error that ended it, if any: the session's game, None for a
+    /// file that is not of a session, and what follows.
+    pub fn session_ended(&mut self, path: &str, error: Option<&str>) -> (Option<GameId>, Vec<Command>) {
+        let Some(session) = self.take_session(path) else { return (None, Vec::new()) };
+        let commands = match error {
+            Some(why) if session.recording => self.session_lost(&session.game, why),
+            Some(why) => vec![Command::Log(format!("session: the end of the one of {} was not recorded: {why}", session.game.name))],
+            None => Vec::new(),
+        };
+        (Some(session.game), commands)
+    }
+
+    /// The files of the sessions whose end the engine has not told.
+    pub fn open_sessions(&self) -> Vec<String> {
+        self.unended.iter().map(|session| session.path.clone()).collect()
+    }
+
+    /// Whether no game is open, as far as the last scan saw, and no session is being
+    /// written.
+    pub fn idle(&self) -> bool {
+        (self.scanned || self.mode != Mode::Detect) && self.current.is_none() && self.unended.is_empty()
+    }
+
+    fn take_session(&mut self, path: &str) -> Option<Session> {
+        let at = self.unended.iter().position(|session| session.path == path)?;
+        Some(self.unended.remove(at))
+    }
+
+    /// The engine took the end of the session being recorded: it tells when the file
+    /// is complete.
+    pub fn stopping_session(&mut self) {
+        for session in &mut self.unended {
+            session.recording = false;
+        }
     }
 
     /// The engine took the target `apply` asked for, and not yet the rest: it has
@@ -855,10 +1109,15 @@ impl Detection {
     /// stopping (STOP_GRACE), which leaves it unknown. The hook deadlines of a target
     /// not known before count from here (A8), and so do those of a game opened again
     /// meanwhile.
-    pub fn answer_status(&mut self, target: &str, recording: bool, now: Instant) -> Option<Apply> {
+    pub fn answer_status(&mut self, status: &EngineStatus, now: Instant) -> Option<Apply> {
+        let EngineStatus { target, recording, session } = status;
+        let (target, recording) = (target.as_str(), *recording);
         let Some(mut unanswered) = self.unanswered.take() else {
             return self.apply(); // a new engine started meanwhile
         };
+        for unended in &mut self.unended {
+            unended.recording = session.as_ref() == Some(&unended.path);
+        }
         if recording && unanswered.change == Change::Recording && !unanswered.apply.recording {
             let since = *unanswered.still_records.get_or_insert(now);
             if now.saturating_duration_since(since) < STOP_GRACE {
@@ -880,8 +1139,14 @@ impl Detection {
         // window that moved to another process of the game goes through A23.
         let same = self.capturing().is_some_and(|_| capture_kind(target) == capture_kind(&wanted));
         let (wanted, game) = if same { (target.into(), game) } else { (wanted.clone(), self.named_by(&wanted)) };
-        Some(Apply { target: wanted, recording: wants_recording, have_target: target.into(), have_recording: recording, game })
+        let (stop_session, start_session) = self.session_changes();
+        Some(Apply { target: wanted, recording: wants_recording, have_target: target.into(), have_recording: recording, game, stop_session, start_session })
     }
+}
+
+/// The log's line of a session that did not end as it was told to.
+fn ended_by_error(game: &GameId, why: &str) -> String {
+    format!("session: the one of {} ended by an error: {why}", game.name)
 }
 
 /// game, window, screen or none, for the UI.

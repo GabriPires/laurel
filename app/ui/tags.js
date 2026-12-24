@@ -89,6 +89,7 @@ function customTagRow(tag) {
       Object.assign(tagsPage, { editing: null, confirming: tag.id, error: null });
       renderTagsPage();
       focusTagRow(tag.id, 'delete-yes');
+      reveal(tagRow(tag.id).querySelector('.confirm'));
     }));
     if (tagsPage.confirming === tag.id) {
       const confirm = tagsPageEl('div', 'confirm danger full');
@@ -110,10 +111,11 @@ function customTagRow(tag) {
   return li;
 }
 
+const tagRow = (id) => [...$('tags-custom').children].find((li) => li.dataset.id === id);
+
 // Focuses the control named `focus` in the row of the custom tag `id`, and returns it.
 function focusTagRow(id, focus) {
-  const row = [...$('tags-custom').children].find((li) => li.dataset.id === id);
-  const el = row?.querySelector(`[data-focus="${focus}"]`);
+  const el = tagRow(id)?.querySelector(`[data-focus="${focus}"]`);
   el?.focus();
   return el;
 }
@@ -133,6 +135,8 @@ function renderTagsPage() {
     return li;
   }));
 
+  const asked = $('tags-custom').querySelector('.confirm:not([hidden])');
+  const askedOf = asked?.closest('li').dataset.id;
   const custom = tagCatalog.tags.filter((tag) => tag.group === 'custom');
   // A tag renamed or deleted meanwhile (in the picker, say) leaves its editing.
   if (!custom.some((tag) => tag.id === tagsPage.editing)) tagsPage.editing = null;
@@ -141,6 +145,10 @@ function renderTagsPage() {
   if (!custom.length) {
     $('tags-custom').replaceChildren(tagsPageEl('li', 'tag-row muted', t('No tags of your own yet: create one below, or in the tag picker of a clip.')));
   }
+  // The question that was open does not open again, and closes when it was answered.
+  const askedRow = asked && tagRow(askedOf);
+  if (askedRow && tagsPage.confirming === askedOf) askedRow.querySelector('.confirm').classList.add('redrawn');
+  else if (askedRow) leave(asked, askedRow);
 
   const again = kept && focusTagRow(kept.id, kept.focus);
   if (again && kept.focus === 'name') again.setSelectionRange(kept.start, kept.end);

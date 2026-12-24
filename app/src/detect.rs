@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use laurel_app_core::clip::RequestError;
-use laurel_app_core::detect::{self as core, Config, EngineLink, Notice, Reporter};
+use laurel_app_core::detect::{self as core, Choices, Config, EngineLink, Notice, Reporter};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -20,7 +20,9 @@ use laurel_app_core::stores::{self, Report};
 use crate::i18n::t;
 use crate::log::log;
 use crate::overlay::{Kind, Notifier};
+use crate::sessions;
 use crate::settings::Store;
+use crate::storage::Storage;
 use crate::win::{self, Win32};
 
 pub use laurel_app_core::detect::{Active, Mode, Screen};
@@ -57,6 +59,11 @@ impl Reporter for AppReporter {
         let notifier = self.0.state::<Notifier>();
         match notice {
             Notice::Recording { game, secs } => notifier.notify(Kind::Info, &t!("Recording|notice"), &t!("{game} · Laurel keeps the last {secs} s", game = game, secs = secs)),
+            Notice::RecordingSession { game } => notifier.notify(Kind::Info, &t!("Recording|notice"), &t!("{game} · the session is being recorded", game = game)),
+            // Both shown over the game even with notices over games off, like A15's: the
+            // player counts on the session.
+            Notice::SessionFailed { game } => notifier.notify_critical(&t!("The session is not being recorded"), &t!("{game}: only clips are saved until it closes", game = game)),
+            Notice::SessionInterrupted { game } => notifier.notify_critical(&t!("The session was interrupted"), &t!("{game}: another one is being recorded, and Laurel recovers the first when no game is open", game = game)),
             Notice::RecordingScreen { secs } => notifier.notify(Kind::Info, &t!("Recording the screen"), &t!("Laurel keeps the last {secs} s of your screen", secs = secs)),
             Notice::RecordingByWindow { game } => notifier.notify(Kind::Info, &t!("Recording {game} by its window", game = game), &t!("Game capture did not start, so Laurel records the game's window")),
             // A15: shown over the game even with notices over games off.
@@ -85,7 +92,7 @@ pub struct Detector {
 }
 
 impl Detector {
-    pub fn new(app: AppHandle, store: Arc<Store>, mode: Mode) -> Arc<Detector> {
+    pub fn new(app: AppHandle, store: Arc<Store>, storage: Arc<Storage>, mode: Mode) -> Arc<Detector> {
         let curated = Curated::shipped();
         let (catalog, reports) = games::scan(curated.clone());
         let settings = store.get();
@@ -98,8 +105,9 @@ impl Detector {
             own_pid: std::process::id(),
             test_fallback: std::env::var("LAUREL_TEST_FALLBACK").is_ok_and(|v| v == "1"),
         };
+        let choices = Choices { enabled: settings.recording_enabled, screen: screen_of(&settings), sessions: settings.records_sessions() };
         Arc::new(Detector {
-            core: core::Detector::new(Win32, EngineRpc(app.clone()), AppReporter(app), mode, settings.recording_enabled, screen_of(&settings), config),
+            core: core::Detector::new(Win32, EngineRpc(app.clone()), AppReporter(app.clone()), sessions::new_file(app, storage, store.clone()), mode, choices, config),
             store,
             curated: Mutex::new(curated),
             catalog: RwLock::new(Arc::new(catalog)),
@@ -202,6 +210,32 @@ impl Detector {
         self.core.set_screen(screen);
     }
 
+    /// Applies a change of the recording mode (spec record.full-session).
+    pub fn set_sessions(&self, sessions: bool) {
+        self.core.set_sessions(sessions);
+    }
+
+    /// Whether a game's session should be being recorded, instead of the replay buffer.
+    pub fn records_session(&self) -> bool {
+        self.core.records_session()
+    }
+
+    /// The engine told that the session in the file `path` ended, and the error that
+    /// ended it, if any: the game's name, when the session was asked for here.
+    pub fn session_ended(&self, path: &str, error: Option<&str>) -> Option<String> {
+        self.core.session_ended(path, error).map(|game| game.name)
+    }
+
+    /// The files of the sessions still being written.
+    pub fn open_sessions(&self) -> Vec<String> {
+        self.core.open_sessions()
+    }
+
+    /// Whether no game is open and no session is being written.
+    pub fn idle(&self) -> bool {
+        self.core.idle()
+    }
+
     /// The name of the current game when it runs as administrator and Laurel does
     /// not, so that it is not recorded.
     pub fn needs_admin_game(&self) -> Option<String> {
@@ -220,6 +254,11 @@ impl Detector {
     /// Called by the disk guard (spec storage.limits).
     pub fn set_disk_paused(&self, paused: bool) {
         self.core.set_disk_paused(paused);
+    }
+
+    /// The engine failed too many times and is not started again by itself.
+    pub fn engine_failed(&self) {
+        self.core.engine_failed();
     }
 
     /// The engine (re)started with the options of `engine_args`.

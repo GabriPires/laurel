@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, SyncSender};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use laurel_engine_core::frames::FrameCounts;
 use laurel_engine_core::obs_lines::{self, AudioLine, AudioLines, Level};
@@ -129,6 +130,9 @@ unsafe extern "C" fn on_log(level: i32, msg: *const c_char, args: *mut c_void, _
     // engine clears the hook's stop signal after OBS set it.
     if let Some((name, message)) = obs_lines::game_capture_line(&line) {
         crate::hook_stop::on_game_capture_line(name, message);
+    }
+    if let Some(event) = obs_lines::session_line(&line) {
+        crate::session::on_line(&event);
     }
 }
 
@@ -375,6 +379,11 @@ pub fn frame_counts() -> FrameCounts {
             lagged: ffi::obs_get_lagged_frames(),
         }
     }
+}
+
+/// Nanoseconds on OBS's clock, which the times of the packets use.
+pub fn uptime_ns() -> u64 {
+    unsafe { ffi::os_gettime_ns() }
 }
 
 /// Whether an encoder type takes each frame as a texture on the GPU (a texture
@@ -708,6 +717,28 @@ impl Drop for Encoder {
     }
 }
 
+/// Reads an output's "stop" signal: its code, and OBS's last message about the output
+/// or its encoders, empty without one. Also tells the health watch of an encoder's
+/// failure.
+///
+/// # Safety
+/// `cd` is the calldata OBS gives the signal's callback.
+pub unsafe fn note_stop_signal(cd: *const ffi::calldata_t) -> (i64, String) {
+    let (code_key, message_key) = (cstr("code"), cstr("last_error"));
+    let mut code = 0i64;
+    ffi::calldata_get_data(cd, code_key.as_ptr(), (&mut code as *mut i64).cast(), size_of::<i64>());
+    let mut message = std::ptr::null();
+    let found = ffi::calldata_get_string(cd, message_key.as_ptr(), &mut message);
+    let message = if found { opt_string(message).unwrap_or_default() } else { String::new() };
+    if code == ffi::OBS_OUTPUT_ENCODE_ERROR {
+        crate::health::encoder_failed(&message);
+    }
+    (code, message)
+}
+
+/// How often a wait for an output's end looks at it.
+pub const SETTLE_POLL: Duration = Duration::from_millis(5);
+
 pub struct Output(*mut ffi::obs_output_t);
 
 impl Output {
@@ -729,12 +760,49 @@ impl Output {
         unsafe { ffi::obs_output_set_audio_encoder(self.0, enc.0, track) }
     }
 
-    pub fn start(&self) -> Result<(), String> {
-        if unsafe { ffi::obs_output_start(self.0) } {
+    /// Applies settings over the current ones; the MP4 output reads them at each start.
+    pub fn update(&self, settings: &Data) {
+        unsafe { ffi::obs_output_update(self.0, settings.ptr()) }
+    }
+
+    /// Has `callback` get each packet right before the output does, on the encoder's
+    /// thread, for as long as the output exists.
+    pub fn add_packet_callback(&self, callback: ffi::packet_callback_t, param: *mut c_void) {
+        unsafe { ffi::obs_output_add_packet_callback(self.0, callback, param) }
+    }
+
+    /// Starts the encoders' engines without starting the output, which does it too:
+    /// this tells an encoder that cannot start from an output that cannot.
+    pub fn initialize_encoders(&self) -> Result<(), String> {
+        if unsafe { ffi::obs_output_initialize_encoders(self.0, 0) } {
             Ok(())
         } else {
-            Err(opt_string(unsafe { ffi::obs_output_get_last_error(self.0) }).unwrap_or_else(|| "obs_output_start failed".into()))
+            Err(self.last_error().unwrap_or_else(|| "obs_output_initialize_encoders failed".into()))
         }
+    }
+
+    /// OBS's last message about the output or its encoder, if it left one.
+    fn last_error(&self) -> Option<String> {
+        opt_string(unsafe { ffi::obs_output_get_last_error(self.0) })
+    }
+
+    /// Starts the output; OBS's message when it did not start, if there is one.
+    pub fn start(&self) -> Result<(), Option<String>> {
+        if unsafe { ffi::obs_output_start(self.0) } { Ok(()) } else { Err(self.last_error()) }
+    }
+
+    /// Waits for the output's end when it is ending, and leaves it ready to start or
+    /// to be released: call it only on an output that was told to stop or that
+    /// stopped. An encoder's failure makes OBS stop every output that has the encoder
+    /// (full_stop in obs-encoder.c), and one that was not running is then left
+    /// "stopping" with nothing to end it, so that its next start or its release waits
+    /// forever; ending it by hand sets it free, and does nothing to one that ended
+    /// (issue #59: the replay buffer and the session share the encoders).
+    pub fn settle(&self) {
+        while self.active() {
+            std::thread::sleep(SETTLE_POLL);
+        }
+        unsafe { ffi::obs_output_end_data_capture(self.0) }
     }
 
     pub fn stop(&self) {
@@ -785,40 +853,59 @@ impl Output {
 
 impl Drop for Output {
     fn drop(&mut self) {
+        // The release stops an output that runs and waits for its end.
+        if !self.active() {
+            self.settle();
+        }
         unsafe { ffi::obs_output_release(self.0) }
     }
 }
 
 impl Output {
-    /// A weak reference for another thread (health.rs): it never keeps the output
-    /// alive, so the output is still destroyed where the recorder drops it.
-    pub fn weak(&self) -> WeakOutput {
-        WeakOutput(unsafe { ffi::obs_output_get_weak_output(self.0) })
+    /// The output for the threads that watch it (health.rs, frames.rs), with the name
+    /// the log gives it. It never keeps the output alive, so the output is still
+    /// destroyed where the recorder drops it. `finishing` says that the output only
+    /// finishes its file: it then counts as one that does not run.
+    pub fn watched(&self, name: &'static str, finishing: impl Fn() -> bool + Send + 'static) -> WatchedOutput {
+        let weak = WeakOutput(unsafe { ffi::obs_output_get_weak_output(self.0) });
+        WatchedOutput { name, frames: Box::new(move || weak.frames().filter(|_| !finishing())) }
     }
 }
 
 /// A weak reference to an output, usable from another thread: libobs' output
 /// getters used here read counters and flags only.
-pub struct WeakOutput(*mut ffi::obs_weak_output_t);
+struct WeakOutput(*mut ffi::obs_weak_output_t);
 
 unsafe impl Send for WeakOutput {}
 
 impl WeakOutput {
-    /// The output's state now, if it still exists: (active, video frames sent to it
-    /// since it last started).
-    pub fn state(&self) -> Option<(bool, i32)> {
+    /// While the output runs, the video frames sent to it since it started.
+    fn frames(&self) -> Option<i32> {
         let output = unsafe { ffi::obs_weak_output_get_output(self.0) };
         if output.is_null() {
             return None;
         }
-        let state = unsafe { (ffi::obs_output_active(output), ffi::obs_output_get_total_frames(output)) };
+        let (active, frames) = unsafe { (ffi::obs_output_active(output), ffi::obs_output_get_total_frames(output)) };
         unsafe { ffi::obs_output_release(output) };
-        Some(state)
+        active.then_some(frames)
     }
 }
 
 impl Drop for WeakOutput {
     fn drop(&mut self) {
         unsafe { ffi::obs_weak_output_release(self.0) }
+    }
+}
+
+/// One of the recorder's outputs, for the threads that watch it.
+pub struct WatchedOutput {
+    pub name: &'static str,
+    frames: Box<dyn Fn() -> Option<i32> + Send>,
+}
+
+impl WatchedOutput {
+    /// While the output runs, the video frames sent to it since it started.
+    pub fn frames(&self) -> Option<i32> {
+        (self.frames)()
     }
 }

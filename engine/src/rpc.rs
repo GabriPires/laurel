@@ -24,10 +24,12 @@ pub fn notify(method: &str, params: Value) {
     send(json!({ "jsonrpc": "2.0", "method": method, "params": params }));
 }
 
-/// What the loop gets: a line from the app, the end of stdin, or a reason to stop
-/// from elsewhere in the engine.
+/// What the loop gets: a line from the app, something the engine itself has to do on
+/// this thread, the end of stdin, or a reason to stop from elsewhere in the engine.
 pub enum Event<T> {
     Line(String),
+    /// Handled as a request of this name, without parameters and without an answer.
+    Own(&'static str),
     Closed,
     Stop(T),
 }
@@ -55,6 +57,14 @@ pub fn serve<T>(events: Receiver<Event<T>>, request_watch: &crate::hang::Watch, 
     for event in events {
         let line = match event {
             Event::Line(line) => line,
+            Event::Own(method) => {
+                request_watch.started(method);
+                if let (Err(e), _) = handle(method, &Value::Null) {
+                    log!("[laurel] {method}: {e}");
+                }
+                request_watch.finished();
+                continue;
+            }
             Event::Closed => return None,
             Event::Stop(reason) => return Some(reason),
         };

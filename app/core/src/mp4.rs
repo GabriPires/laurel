@@ -1,7 +1,8 @@
 //! Minimal MP4 reader for the library (spec library.browse): duration, video size,
 //! frame rate and keyframe times (for the fast trim, spec edit.trim) from the `moov`
 //! box, without decoding. Only box headers are read until `moov` is found, so large
-//! clips cost a few reads.
+//! clips cost a few reads. Of a session that was interrupted, which OBS leaves in
+//! fragments, it finds what can be recovered ([`fragments`]).
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -29,9 +30,43 @@ pub fn probe(path: &Path) -> Result<Mp4Info, String> {
 pub struct VideoFrames {
     pub times: Vec<f64>,
     pub keyframes: Vec<f64>,
-    /// How far decode times run behind presentation times (B-frames), in seconds:
-    /// the first frame's composition offset.
+    /// How far decode times run behind presentation times (B-frames), in seconds, as
+    /// FFmpeg counts them: the first frame's composition offset in a clip, and how
+    /// far the lowest offset goes below zero in a session (record.full-session), whose
+    /// first frame has none.
     pub delay: f64,
+}
+
+/// Frames one `step` apart: `count` of them, the first at `start`, in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameRun {
+    pub start: f64,
+    pub step: f64,
+    pub count: usize,
+}
+
+/// How far a frame's time in a run can be from its own: well under the half
+/// millisecond the trims allow for.
+const RUN_TOLERANCE: f64 = 1e-6;
+
+impl VideoFrames {
+    /// The frames' times as runs at a steady rate, for the interface: the engine records
+    /// at one rate, so the 648000 frames of a session of 3 h are one run and not a list
+    /// of 10 MB.
+    pub fn runs(&self) -> Vec<FrameRun> {
+        let mut runs: Vec<FrameRun> = Vec::new();
+        for &time in &self.times {
+            match runs.last_mut() {
+                Some(run) if run.count == 1 => {
+                    run.step = time - run.start;
+                    run.count = 2;
+                }
+                Some(run) if (run.start + run.count as f64 * run.step - time).abs() < RUN_TOLERANCE => run.count += 1,
+                _ => runs.push(FrameRun { start: time, step: 0.0, count: 1 }),
+            }
+        }
+        runs
+    }
 }
 
 pub fn video_frames(path: &Path) -> Result<VideoFrames, String> {
@@ -78,7 +113,8 @@ pub fn video_frames(path: &Path) -> Result<VideoFrames, String> {
             None => times.clone(),
         };
         times.sort_by(f64::total_cmp);
-        return Ok(VideoFrames { times, keyframes, delay: first.max(0) as f64 / scale.max(1) as f64 });
+        let below = -cts.iter().copied().min().unwrap_or(0).min(0);
+        return Ok(VideoFrames { times, keyframes, delay: (first.max(0) + below) as f64 / scale.max(1) as f64 });
     }
     Err("no video track".into())
 }
@@ -88,31 +124,191 @@ fn read_moov(path: &Path) -> Result<Vec<u8>, String> {
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     let mut pos = 0;
     while pos + 8 <= len {
-        file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
-        let mut head = [0u8; 16];
-        file.read_exact(&mut head[..8]).map_err(|e| e.to_string())?;
-        let mut size = u32::from_be_bytes(head[0..4].try_into().unwrap()) as u64;
-        let mut header = 8;
-        if size == 1 {
-            file.read_exact(&mut head[8..16]).map_err(|e| e.to_string())?;
-            size = u64::from_be_bytes(head[8..16].try_into().unwrap());
-            header = 16;
-        } else if size == 0 {
-            size = len - pos;
+        let mut found = box_head(&mut file, pos)?;
+        if found.size == 0 {
+            found.size = len - pos;
         }
         // A box past the end of the file: the file was cut short, or the size is
         // damaged; nothing after it can be found.
-        if size < header || size > len - pos {
+        if !found.fits(len - pos) {
             break;
         }
-        if &head[4..8] == b"moov" {
-            let mut moov = vec![0u8; (size - header) as usize];
-            file.read_exact(&mut moov).map_err(|e| e.to_string())?;
+        if &found.kind == b"moov" {
+            let moov = found.payload(&mut file)?;
+            // A session (record.full-session) being recorded, or left by an engine that
+            // died: its samples are in fragments after this box, until it is complete.
+            if child(&moov, b"mvex").is_some() {
+                return Err("the file is not complete".into());
+            }
             return Ok(moov);
         }
-        pos += size;
+        pos += found.size;
     }
     Err("no moov box".into())
+}
+
+/// The header of one of a file's outermost boxes.
+struct BoxHead {
+    kind: [u8; 4],
+    /// The header's own size.
+    header: u64,
+    /// The size of the box, its header included, as the file says it.
+    size: u64,
+}
+
+/// The header of the box at `pos`; the file is left where its payload starts.
+fn box_head(file: &mut File, pos: u64) -> Result<BoxHead, String> {
+    file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+    let mut head = [0u8; 16];
+    file.read_exact(&mut head[..8]).map_err(|e| e.to_string())?;
+    let (mut header, mut size) = (8, be32(&head, 0));
+    if size == 1 {
+        file.read_exact(&mut head[8..16]).map_err(|e| e.to_string())?;
+        (header, size) = (16, be64(&head, 8));
+    }
+    Ok(BoxHead { kind: head[4..8].try_into().unwrap(), header, size })
+}
+
+impl BoxHead {
+    /// Whether the box is whole in the `left` bytes of the file from its start on.
+    fn fits(&self, left: u64) -> bool {
+        self.size >= self.header && self.size <= left
+    }
+
+    /// The payload, right after [`box_head`] read the header.
+    fn payload(&self, file: &mut File) -> Result<Vec<u8>, String> {
+        let mut payload = vec![0u8; (self.size - self.header) as usize];
+        file.read_exact(&mut payload).map_err(|e| e.to_string())?;
+        Ok(payload)
+    }
+}
+
+/// What a session (record.full-session) that was interrupted still has. OBS writes it in
+/// fragments of about a second, each a `moof` box, with where its samples are, and an
+/// `mdat` box, with the samples; only a session that ends has the one table of them all
+/// that the rest of this reader needs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fragments {
+    /// Where the last whole fragment ends, in bytes from the start of the file.
+    pub end: u64,
+    /// How long the video up to there is; 0 when no fragment is whole.
+    pub duration_ms: u64,
+    /// The video's frames up to there.
+    pub frames: u64,
+    pub audio_tracks: u32,
+    /// There is more of the session than what can be read: fragments after bytes that are
+    /// not one, whole ones that do not say how long the video is, or samples without what
+    /// says where each is.
+    pub damaged: bool,
+}
+
+/// The most a `moof` box can take. One of a second takes a few kilobytes; more is a
+/// damaged size.
+const MAX_MOOF: u64 = 16 << 20;
+
+/// The whole fragments of the session in the file `path`, whose recording was
+/// interrupted. The last one is usually cut, and after a power cut zeros can take the
+/// place of the last writes: what comes after the whole ones is lost anyway.
+pub fn fragments(path: &Path) -> Result<Fragments, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut found = Fragments::default();
+    let mut video = None;
+    // What the `moof` just read says of the video, until its `mdat` is found whole.
+    let mut next_fragment = None;
+    let mut pos = 0;
+    while pos + 8 <= len {
+        let next = box_head(&mut file, pos)?;
+        // Not a fragment's: the one box that OBS puts all the samples in when a session
+        // ends, whose table comes after it and is not there.
+        found.damaged |= &next.kind == b"mdat" && next_fragment.is_none();
+        if !next.fits(len - pos) {
+            break;
+        }
+        match &next.kind {
+            b"moov" => {
+                let moov = next.payload(&mut file)?;
+                found.audio_tracks = parse_moov(&moov).audio_tracks;
+                video = VideoTrack::of(&moov);
+            }
+            b"moof" if next.size <= MAX_MOOF => {
+                let moof = next.payload(&mut file)?;
+                next_fragment = Some(video.as_ref().and_then(|v| v.in_fragment(&moof)).unwrap_or_default());
+            }
+            b"mdat" => {
+                if let Some(FragmentVideo { end_ms, frames }) = next_fragment.take() {
+                    found.end = pos + next.size;
+                    found.duration_ms = found.duration_ms.max(end_ms);
+                    found.frames += frames;
+                }
+            }
+            _ => {}
+        }
+        pos += next.size;
+    }
+    // Past the start of the one at `pos`, which is usually the one that was cut.
+    let no_video = found.end > 0 && found.duration_ms == 0;
+    found.damaged |= no_video || has_fragment_after(&mut file, pos + 8)?;
+    Ok(found)
+}
+
+/// Whether a fragment starts anywhere from `pos` on.
+fn has_fragment_after(file: &mut File, pos: u64) -> Result<bool, String> {
+    /// How every fragment starts, past its size: the `mfhd` box, always this long.
+    const START: &[u8] = b"moof\0\0\0\x10mfhd";
+    file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    loop {
+        // The end of one piece can have the beginning of what the next one completes.
+        bytes.drain(..bytes.len().saturating_sub(START.len() - 1));
+        if file.by_ref().take(1 << 20).read_to_end(&mut bytes).map_err(|e| e.to_string())? == 0 {
+            return Ok(false);
+        }
+        if bytes.windows(START.len()).any(|w| w == START) {
+            return Ok(true);
+        }
+    }
+}
+
+/// The video track of a session in fragments.
+struct VideoTrack {
+    id: u64,
+    timescale: u64,
+}
+
+impl VideoTrack {
+    fn of(moov: &[u8]) -> Option<VideoTrack> {
+        boxes(moov).filter(|(kind, _)| kind == b"trak").find_map(|(_, trak)| {
+            let mdia = child(trak, b"mdia")?;
+            child(mdia, b"hdlr").filter(|h| h.get(8..12) == Some(b"vide".as_slice()))?;
+            let tkhd = child(trak, b"tkhd")?;
+            let id = be32(tkhd, if tkhd.first() == Some(&1) { 20 } else { 12 });
+            let (timescale, _) = child(mdia, b"mdhd").map(timing).filter(|(scale, _)| *scale > 0)?;
+            Some(VideoTrack { id, timescale })
+        })
+    }
+
+    /// The video of a fragment, which starts where its `tfdt` says; its samples are all as
+    /// long as its header (`tfhd`) says.
+    fn in_fragment(&self, moof: &[u8]) -> Option<FragmentVideo> {
+        let traf = boxes(moof).filter(|(kind, _)| kind == b"traf").map(|(_, traf)| traf).find(|traf| child(traf, b"tfhd").is_some_and(|h| be32(h, 4) == self.id))?;
+        let (tfhd, tfdt) = (child(traf, b"tfhd")?, child(traf, b"tfdt")?);
+        let start = if tfdt.first() == Some(&1) { be64(tfdt, 4) } else { be32(tfdt, 4) };
+        // The samples' length comes after the fields that the flags say are there.
+        let flags = be32(tfhd, 0);
+        let at = 8 + if flags & 0x1 != 0 { 8 } else { 0 } + if flags & 0x2 != 0 { 4 } else { 0 };
+        let each = if flags & 0x8 != 0 { be32(tfhd, at) } else { 0 };
+        let frames: u64 = boxes(traf).filter(|(kind, _)| kind == b"trun").map(|(_, trun)| be32(trun, 4)).sum();
+        Some(FragmentVideo { end_ms: mul_div(start.saturating_add(frames.saturating_mul(each)), 1000, self.timescale), frames })
+    }
+}
+
+/// The video of a fragment.
+#[derive(Default)]
+struct FragmentVideo {
+    /// Where it ends, from the start of the session.
+    end_ms: u64,
+    frames: u64,
 }
 
 /// Child boxes of a box payload as (type, payload).

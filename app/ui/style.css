@@ -36,16 +36,43 @@
   --display: "Cinzel", Georgia, serif;
   --sans: "Figtree", "Segoe UI", system-ui, sans-serif;
   --mono: "JetBrains Mono", Consolas, monospace;
+  /* Movement (spec app.animations): one curve, and the time of each kind, which
+     motion.js reads here too. A control's is for its colour and for its sinking. */
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --time-screen: 160ms;
+  --time-hover: 160ms;
+  --time-notice: 160ms;
+  --time-menu: 140ms;
+  --time-control: 120ms;
+  --time-active: 160ms;
+  --time-glow: 600ms;
+  --time-card: 200ms;
+  --time-list: 200ms;
+  --time-fresh: 900ms;
+  interpolate-size: allow-keywords;
   font-family: var(--sans);
   font-size: 14px;
 }
 
 * { box-sizing: border-box; }
-[hidden] { display: none !important; }
+/* What is hidden may still be fading away: it takes no click, key or focus meanwhile. */
+[hidden] { display: none !important; interactivity: inert; }
 html, body { height: 100%; }
 body { margin: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--ground); color: var(--text); }
 button, select, input { font: inherit; }
 button { color: inherit; }
+/* A button changes colour with the pointer and sinks a little under a click: less when it
+   is wide, as an item of a menu, and not at all when it is a card, the recorder's state, a
+   tab, a part of the trim or a button of the window. While it is down it also takes the
+   pointer where it was before it sank, so that a click at its edge is not lost. */
+:where(button, .segmented span) { --sink: 0.03; position: relative; }
+:where(button:not(.pin, .stroke), .segmented span) { transition: background-color var(--time-control) var(--ease), border-color var(--time-control) var(--ease), color var(--time-control) var(--ease), opacity var(--time-control) var(--ease), scale var(--time-control) var(--ease); }
+.side-item, .storage-btn, .detail-game, .marker-pick, .pin-menu button { --sink: 0.012; }
+.item, .status, .window-buttons button, .details-tabs button, .stepper button { --sink: 0; }
+:root:not(.still) :is(button:not(.pin, .stroke), .segmented span):active:not(:disabled) { scale: calc(1 - var(--sink)); transition-duration: calc(0.4 * var(--time-control)); }
+:is(button:not(.pin, .stroke), .segmented span):active::after { content: ""; position: absolute; inset: -2%; }
+/* The one glow of a button that saved something (motion.js). */
+.glows::before { content: ""; position: absolute; z-index: 1; inset: 0; border: 2px solid var(--light); border-radius: inherit; background: color-mix(in srgb, var(--light) 30%, transparent); opacity: 0; pointer-events: none; }
 :focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .spacer { flex: 1 1 0; }
 .muted { color: var(--muted); }
@@ -59,7 +86,7 @@ button { color: inherit; }
 .brand { display: flex; align-items: center; gap: 8px; color: var(--primary); }
 .brand span { font: 700 16px var(--display); letter-spacing: 2px; }
 .status { display: inline-flex; align-items: center; gap: 8px; max-width: 360px; padding: 6px 12px; border: 0; border-radius: 999px; background: var(--raised); color: var(--soft); font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
-.status::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 4px; background: currentColor; }
+.status::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 4px; background: currentColor; transition: background-color var(--time-control) var(--ease), border-color var(--time-control) var(--ease); }
 .status.waiting::before { background: transparent; border: 1.5px solid var(--muted); }
 .status.ready { background: var(--primary-bg); color: var(--primary); }
 .status.off, .status.starting { background: var(--warn-bg); color: var(--warn); }
@@ -75,8 +102,8 @@ button { color: inherit; }
 .window-buttons .close:hover { background: #c42b1c; color: #fff; }
 
 /* Switch: a checkbox with role="switch" */
-input.switch { appearance: none; flex: none; position: relative; width: 40px; height: 22px; margin: 0; border: 1px solid var(--line); border-radius: 11px; background: var(--raised); cursor: pointer; transition: background 0.12s; }
-input.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 8px; background: var(--muted); transition: left 0.12s; }
+input.switch { appearance: none; flex: none; position: relative; width: 40px; height: 22px; margin: 0; border: 1px solid var(--line); border-radius: 11px; background: var(--raised); cursor: pointer; transition: background var(--time-control) var(--ease); }
+input.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 8px; background: var(--muted); transition: left var(--time-control) var(--ease); }
 input.switch:checked { border-color: var(--primary); background: var(--primary); }
 input.switch:checked::after { left: 20px; background: var(--on-primary); }
 input.switch:disabled { opacity: 0.45; cursor: default; }
@@ -89,13 +116,37 @@ input.switch:disabled { opacity: 0.45; cursor: default; }
 .rail { flex: none; display: flex; flex-direction: column; align-items: center; gap: 8px; width: 60px; padding: 12px 0; border-right: 1px solid var(--line); }
 .rail-btn { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; border: 0; border-radius: 22px; background: transparent; color: var(--muted); cursor: pointer; }
 .rail-btn:hover { background: var(--raised); color: var(--text); }
-.rail-btn.active { background: var(--primary-bg); color: var(--primary); }
-.content { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
-.view { flex: 1 1 auto; min-height: 0; display: flex; }
+.rail-btn.active { background: transparent; color: var(--primary); }
+/* The four banners, a row each (one more needs its row here), and the views, all in the
+   last one: one that left fades over the new one, which rises. */
+.content { flex: 1 1 auto; min-width: 0; display: grid; grid-template: repeat(4, auto) minmax(0, 1fr) / minmax(0, 1fr); }
+.view { grid-area: 5 / 1; min-height: 0; display: flex; background: var(--ground); transition: opacity var(--time-screen) var(--ease), translate var(--time-screen) var(--ease), display var(--time-screen) allow-discrete, margin-top var(--time-notice) var(--ease); }
+.view[hidden] { z-index: 3; opacity: 0; }
+@starting-style { .content:not(.item-moves) > .view:not([hidden]) { translate: 0 8px; } }
+/* An item opens and closes: the screens only fade, and sooner than its picture gets there. */
+.item-moves > .view { transition-duration: calc(0.8 * var(--time-card)), 0s, calc(0.8 * var(--time-card)), var(--time-notice); }
+.item-moves > #view-viewer { transition-duration: calc(0.7 * var(--time-card)), 0s, calc(0.7 * var(--time-card)), var(--time-notice); }
+/* The picture on its way between a card and the player (card-motion.js), over both screens.
+   Meanwhile the card has no picture, and the player waits for it. The player's own is still
+   drawn, too faint to be seen: a video at 0 is not, and one played already loses frames. */
+.flight { grid-area: 5 / 1; position: relative; z-index: 4; overflow: clip; pointer-events: none; }
+.flyer { position: absolute; left: 0; top: 0; border-radius: 6px; background: var(--surface) center / cover no-repeat; overflow: clip; transform-origin: 0 0; will-change: transform; }
+.flyer > * { position: absolute; inset: 0; width: 100%; height: 100%; }
+.item.away .thumb { opacity: 0; }
+.viewer-media.awaited > * { opacity: 0.01; }
+/* The bar of a selection that typing in the search emptied goes at once. */
+.selection-bar.at-once { transition: none; }
 .pane { flex: 1 1 auto; min-width: 0; overflow: auto; background: var(--panel); }
 
-/* Banners (administrator, start with Windows) */
-.banner { flex: none; display: flex; align-items: center; gap: 12px; margin: 12px 16px 0; padding: 14px 16px; border: 1px solid rgba(18, 217, 155, 0.35); border-radius: 8px; background: rgba(18, 217, 155, 0.08); }
+/* The active item of a list: its highlight is a piece apart, which slides to the next one
+   (motion.js). */
+.rail-btn, .side-item, .segmented span, .segmented button, .details-tabs button { isolation: isolate; }
+:where(.rail-btn.active, .side-item.active, .segmented input:checked + span, .segmented button[aria-pressed="true"], .details-tabs button[aria-selected="true"])::before { content: ""; position: absolute; z-index: -1; inset: 0; border-radius: inherit; background: var(--primary-bg); transform-origin: 0 0; pointer-events: none; }
+
+/* Banners (administrator, start with Windows): they open by their height, and push the view down. */
+.banner { display: flex; align-items: center; gap: 12px; margin: 12px 16px 0; padding: 14px 16px; border: 1px solid rgba(18, 217, 155, 0.35); border-radius: 8px; background: rgba(18, 217, 155, 0.08); overflow: clip; transition: opacity var(--time-notice) var(--ease), height var(--time-notice) var(--ease), padding var(--time-notice) var(--ease), margin var(--time-notice) var(--ease), border-width var(--time-notice) var(--ease), display var(--time-notice) allow-discrete; }
+.banner[hidden] { height: 0; margin-top: 0; padding-block: 0; border-block-width: 0; opacity: 0; }
+@starting-style { .banner:not([hidden]) { height: 0; margin-top: 0; padding-block: 0; border-block-width: 0; opacity: 0; } }
 .banner div { flex: 1; min-width: 0; }
 .banner p { margin: 2px 0 0; color: var(--soft); font-size: 13px; }
 .banner.warn { border-color: var(--danger-line); background: var(--danger-bg); }
@@ -108,7 +159,8 @@ input.switch:disabled { opacity: 0.45; cursor: default; }
 .side-title { margin: 0; padding: 0 10px 12px; font: 700 18px var(--display); letter-spacing: 1px; }
 .side-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--soft); text-align: left; cursor: pointer; }
 .side-item:hover { background: var(--surface); color: var(--text); }
-.side-item.active { background: var(--primary-soft); color: var(--text); font-weight: 600; }
+.side-item.active { background: transparent; color: var(--text); font-weight: 600; }
+.side-item.active::before { background: var(--primary-soft); }
 .side-item.active > svg { color: var(--primary); }
 /* A row's icon keeps its size beside a long name, such as a tag's (spec library.tags). */
 .side-item > svg { flex: none; }
@@ -121,8 +173,12 @@ input.switch:disabled { opacity: 0.45; cursor: default; }
 .side-foot { display: flex; flex-direction: column; gap: 8px; margin-top: auto; padding: 12px 10px 2px; border-top: 1px solid var(--line); }
 .storage-btn { width: 100%; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent; text-align: left; cursor: pointer; }
 .storage-btn:hover .mono-small { color: var(--soft); }
+.storage-sessions { display: flex; flex-direction: column; gap: 8px; }
 .side-group { display: flex; flex-direction: column; gap: 2px; }
 .side-search { margin: 0 4px 6px; }
+/* Settings has more rows than the library: closer titles keep them all in the default
+   window (1200x760) without a scroll bar. */
+#view-settings .side-label { padding-top: 11px; padding-bottom: 4px; }
 .small-note { margin: 12px 10px; font-size: 13px; }
 .game-tile { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 4px; background: var(--raised); color: var(--muted); font-size: 10px; font-weight: 600; }
 .game-tile.big { width: 28px; height: 28px; border-radius: 6px; font-size: 13px; }
@@ -164,7 +220,10 @@ kbd { font: 500 11px var(--mono); padding: 2px 6px; border-radius: 4px; backgrou
 .btn-primary kbd { background: rgba(2, 22, 16, 0.16); color: var(--on-primary); }
 
 /* Library */
-.library-pane { display: flex; flex-direction: column; gap: 18px; padding: 18px 22px 24px; }
+/* The scroll bar has its room even when it is not needed. Without it, each change of the
+   pane's height or place measures every card twice, with the bar and without it, and what
+   opens above a long library stutters. */
+.library-pane { position: relative; display: flex; flex-direction: column; gap: 18px; padding: 18px 22px 24px; scrollbar-gutter: stable; }
 .filter-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 h1 { margin: 0; font: 700 22px var(--display); letter-spacing: 1px; }
 .filter-bar h1 { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -175,30 +234,50 @@ h1 { margin: 0; font: 700 22px var(--display); letter-spacing: 1px; }
 .group-title { margin: 0; font-size: 12px; font-weight: 500; letter-spacing: 1.6px; text-transform: uppercase; color: var(--muted); }
 .library-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 18px; }
 .item { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 0; border: 0; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
-.thumb { position: relative; aspect-ratio: 16 / 9; border: 1px solid var(--line); border-radius: 6px; background: var(--surface) center / cover no-repeat; }
+.thumb { position: relative; aspect-ratio: 16 / 9; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); transition: border-color var(--time-hover) var(--ease); }
+.thumb-frame { position: absolute; inset: 0; border-radius: 5px; overflow: clip; }
+.thumb-picture { position: absolute; inset: 0; background: center / cover no-repeat; transition: scale var(--time-hover) var(--ease); }
 .item:hover .thumb { border-color: var(--muted); }
+:root:not(.still) .item:hover .thumb-frame > * { scale: 1.04; }
+/* The one highlight of a card that is new (card-motion.js): violet for a clip and a session,
+   green for a screenshot. */
+.item { --light: var(--accent); }
+.item.shot { --light: var(--primary); }
+.fresh .thumb::after { content: ""; position: absolute; z-index: 2; inset: -1px; border: 2px solid var(--light); border-radius: 6px; box-shadow: 0 0 0 4px color-mix(in srgb, var(--light) 22%, transparent); opacity: 0; pointer-events: none; }
+/* The cards that left the list, while they fade: where they were, under the ones that move. */
+.cards-gone { position: absolute; left: 0; top: 0; pointer-events: none; }
+.cards-gone > * { position: absolute; }
+/* A card drawn again under the pointer (library.js). */
+.redrawn .thumb, .redrawn .thumb *, .redrawn .group-select { transition: none; }
 .item:focus-visible { outline: none; }
 .item:focus-visible .thumb { outline: 2px solid var(--primary); outline-offset: 2px; }
-.play { position: absolute; left: 50%; top: 50%; display: flex; align-items: center; justify-content: center; width: 38px; height: 38px; margin: -19px 0 0 -19px; border-radius: 19px; background: rgba(11, 12, 18, 0.6); opacity: 0; transition: opacity 0.12s; }
+.play { position: absolute; left: 50%; top: 50%; display: flex; align-items: center; justify-content: center; width: 38px; height: 38px; margin: -19px 0 0 -19px; border-radius: 19px; background: rgba(11, 12, 18, 0.6); opacity: 0; transition: opacity var(--time-control) var(--ease); }
 .item:hover .play, .item:focus-visible .play { opacity: 1; }
-.preview { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 5px; object-fit: cover; opacity: 0; transition: opacity 0.15s; pointer-events: none; }
+.preview { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity 0.15s var(--ease), scale var(--time-hover) var(--ease); pointer-events: none; }
 .preview.shown { opacity: 1; }
 .item.previewing .play { opacity: 0; }
 /* The look of what sits over a thumbnail: Kept, the trophy, a clip's length, the
    days left in Recently deleted and the tags. */
-.kept, .trophy, .badge, .deleted-badge, .card-tag, .card-more { padding: 2px 6px; border-radius: 4px; background: var(--scrim); font-size: 12px; }
-/* Marks at the top left of a thumbnail: kept (violet) and made from an achievement (blue trophy). */
+.kept, .trophy, .session-mark, .badge, .deleted-badge, .card-tag, .card-more { padding: 2px 6px; border-radius: 4px; background: var(--scrim); font-size: 12px; }
+/* Marks at the top left of a thumbnail: a whole session, kept (violet) and made from an
+   achievement (blue trophy). */
 .marks { z-index: 1; position: absolute; left: 8px; top: 8px; display: flex; gap: 4px; }
 .kept, .trophy { display: inline-flex; align-items: center; gap: 4px; }
+.session-mark { color: var(--text); font-weight: 600; }
 .kept { color: var(--accent); }
 .trophy { color: var(--trophy); }
 .side-item .trophy-icon, .trophy-value { color: var(--trophy); }
 /* The bottom of a thumbnail: the tags over the days left in Recently deleted on the
-   left, a clip's length on the right; the tags stop 8 px before it, or take the
+   left, a video's length on the right; the tags stop 8 px before it, or take the
    whole width on a screenshot. */
 .thumb-foot { z-index: 1; position: absolute; left: 8px; right: 8px; bottom: 8px; display: flex; align-items: flex-end; gap: 8px; }
 .thumb-left { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 .badge { flex: none; margin-left: auto; font: 500 11px var(--mono); }
+/* A session's strip, with a tick per marker, under the bottom row. */
+.marker-strip { z-index: 1; position: absolute; left: 0; right: 0; bottom: 0; height: 14px; border-radius: 0 0 5px 5px; background: var(--scrim); overflow: hidden; }
+.marker-strip i { position: absolute; top: 3px; bottom: 3px; width: 2px; margin-left: -1px; background: var(--soft); }
+.marker-strip i.achievement { background: var(--trophy); }
+.has-strip .thumb-foot { bottom: 20px; }
 /* The tags on a card (spec library.tags): grown from nothing up to its own width,
    each chip keeps a short name whole and cuts a long one with "…"; "+N" never
    shrinks. */
@@ -210,18 +289,43 @@ h1 { margin: 0; font: 700 22px var(--display); letter-spacing: 1px; }
 .item .meta { font-size: 12px; color: var(--muted); }
 
 /* Selecting several items: a box on each card, the bar over the grid */
-.select-box { z-index: 2; position: absolute; right: 8px; top: 8px; display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; border: 2px solid var(--soft); border-radius: 6px; background: var(--scrim); color: var(--on-primary); opacity: 0; transition: opacity 0.12s; }
+.select-box { z-index: 2; position: absolute; right: 8px; top: 8px; display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; border: 2px solid var(--soft); border-radius: 6px; background: var(--scrim); color: var(--on-primary); opacity: 0; transition: opacity var(--time-control) var(--ease); }
 .select-box svg { visibility: hidden; }
 .item:hover .select-box, .item:focus-visible .select-box, .selecting .select-box { opacity: 1; }
 .item.selected .select-box { border-color: var(--primary); background: var(--primary); }
 .item.selected .select-box svg { visibility: visible; }
 .item.selected .thumb { border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary); }
 .group-head { display: flex; align-items: center; gap: 12px; }
-.group-select { opacity: 0; transition: opacity 0.12s; }
+.group-select { opacity: 0; }
 section:hover > .group-head .group-select, .selecting .group-select, .group-select:focus-visible { opacity: 1; }
 .selection-bar { position: sticky; top: -18px; z-index: 3; margin: -6px 0; padding: 10px 14px; border: 1px solid var(--primary); border-radius: 8px; background: var(--panel); }
 .selection-bar.danger { border-color: var(--danger-line); }
-.selection-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.selection-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; transition: opacity var(--time-menu) var(--ease); }
+@starting-style { .selection-main:not([hidden]) { opacity: 0; } }
+/* What opens in the middle of a page, by its height: the bar, the tag picker of the viewer
+   and the questions. Closed, each takes back the gap that its page leaves around it. None
+   stops at the height of what it holds, which a column would give it for its least. The tag
+   picker and the menu of the pins open from their button. */
+.selection-bar, .confirm, .tag-picker { flex: none; min-height: 0; }
+.confirm, #viewer-tags .tag-picker, .selection-bar[hidden] { overflow: clip; }
+.selection-bar, .confirm, .tag-picker, .pin-menu { transition: opacity var(--time-menu) var(--ease), translate var(--time-menu) var(--ease), scale var(--time-menu) var(--ease), height var(--time-menu) var(--ease), padding var(--time-menu) var(--ease), margin var(--time-menu) var(--ease), border-width var(--time-menu) var(--ease), display var(--time-menu) allow-discrete; }
+.selection-bar[hidden] { height: 0; margin: 0 0 -18px; padding-block: 0; border-block-width: 0; opacity: 0; translate: 0 -8px; }
+.confirm[hidden] { height: 0; margin-top: -8px; padding-block: 0; border-block-width: 0; opacity: 0; translate: 0 6px; }
+:is(.row-item, .tag-list) .confirm[hidden] { margin-top: -12px; }
+.tag-picker { transform-origin: 0 0; }
+.sel-tags .tag-picker { transform-origin: 100% 0; }
+.tag-picker[hidden] { opacity: 0; translate: 0 -6px; scale: 0.96; }
+#viewer-tags .tag-picker[hidden] { height: 0; margin-top: -8px; padding-block: 0; border-block-width: 0; }
+.pin-menu { transform-origin: 0 100%; }
+.pin-menu[hidden] { opacity: 0; translate: 0 6px; scale: 0.94; }
+@starting-style {
+  .selection-bar:not([hidden]) { height: 0; margin: 0 0 -18px; padding-block: 0; border-block-width: 0; opacity: 0; translate: 0 -8px; }
+  .confirm:not([hidden], .redrawn) { height: 0; margin-top: -8px; padding-block: 0; border-block-width: 0; opacity: 0; translate: 0 6px; }
+  :is(.row-item, .tag-list) .confirm:not([hidden], .redrawn) { margin-top: -12px; }
+  .tag-picker:not([hidden]) { opacity: 0; translate: 0 -6px; scale: 0.96; }
+  #viewer-tags .tag-picker:not([hidden]) { height: 0; margin-top: -8px; padding-block: 0; border-block-width: 0; }
+  .pin-menu:not([hidden], .redrawn) { opacity: 0; translate: 0 6px; scale: 0.94; }
+}
 .selection-main .link-btn { align-self: center; }
 .selection-count { font-weight: 600; }
 /* The selection bar's Tags button opens the viewer's tag picker under it, over the grid. */
@@ -230,7 +334,9 @@ section:hover > .group-head .group-select, .selecting .group-select, .group-sele
 .selection-question { color: var(--text); }
 .deleted-badge { color: var(--danger-text); }
 .deleted-note { margin: 0; padding: 10px 12px; border: 1px solid var(--danger-line); border-radius: 8px; background: var(--danger-bg); color: var(--soft); font-size: 13px; }
-.toast { z-index: 20; position: fixed; left: 50%; bottom: 24px; display: flex; align-items: center; gap: 16px; max-width: calc(100vw - 48px); padding: 12px 18px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); transform: translateX(-50%); }
+.toast { z-index: 20; position: fixed; left: 50%; bottom: 24px; display: flex; align-items: center; gap: 16px; max-width: calc(100vw - 48px); padding: 12px 18px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); transform: translateX(-50%); transition: opacity var(--time-notice) var(--ease), translate var(--time-notice) var(--ease), display var(--time-notice) allow-discrete; }
+.toast[hidden] { opacity: 0; translate: 0 10px; }
+@starting-style { .toast:not([hidden]) { opacity: 0; translate: 0 10px; } }
 .toast .link-btn { align-self: center; }
 
 /* Viewer */
@@ -241,7 +347,7 @@ section:hover > .group-head .group-select, .selecting .group-select, .group-sele
 .back:hover { background: var(--surface); color: var(--text); }
 .stage { position: relative; flex: 1 1 0; min-height: 200px; border: 1px solid var(--line); border-radius: 8px; background: #000; overflow: hidden; }
 .viewer-media video, .viewer-media img { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: contain; background: #000; }
-.stage-arrow { position: absolute; top: 50%; display: flex; align-items: center; justify-content: center; width: 40px; height: 40px; margin-top: -20px; border: 0; border-radius: 20px; background: rgba(11, 12, 18, 0.6); color: var(--text); cursor: pointer; opacity: 0; transition: opacity 0.12s; }
+.stage-arrow { position: absolute; top: 50%; display: flex; align-items: center; justify-content: center; width: 40px; height: 40px; margin-top: -20px; border: 0; border-radius: 20px; background: rgba(11, 12, 18, 0.6); color: var(--text); cursor: pointer; opacity: 0; }
 .stage:hover .stage-arrow:not(:disabled), .stage-arrow:focus-visible { opacity: 1; }
 .stage-arrow:disabled { display: none; }
 .stage-arrow:hover { background: var(--scrim); }
@@ -249,7 +355,7 @@ section:hover > .group-head .group-select, .selecting .group-select, .group-sele
 .stage-arrow.next { right: 12px; }
 /* Laurel's own player bar: shown while paused, on hover and with the keyboard;
    the trim timeline is its seek bar. */
-.player-bar { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--scrim); opacity: 0; transition: opacity 0.15s; }
+.player-bar { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--scrim); opacity: 0; transition: opacity 0.15s var(--ease); }
 .stage.paused .player-bar, .stage:hover .player-bar, .player-bar:focus-within { opacity: 1; }
 .player-btn { display: flex; align-items: center; justify-content: center; width: 34px; height: 34px; border: 0; border-radius: 17px; background: transparent; color: var(--text); cursor: pointer; }
 .player-btn:hover { background: var(--raised); }
@@ -275,7 +381,7 @@ body.player-full .stage { position: fixed; inset: 0; z-index: 50; border: 0; bor
 .segmented label { position: relative; }
 .segmented input { position: absolute; opacity: 0; pointer-events: none; }
 .segmented span { display: block; padding: 5px 10px; border-radius: 4px; color: var(--muted); font-size: 13px; font-weight: 500; cursor: pointer; }
-.segmented input:checked + span { background: var(--primary-bg); color: var(--primary); font-weight: 600; }
+.segmented input:checked + span { color: var(--primary); font-weight: 600; }
 .segmented input:focus-visible + span { outline: 2px solid var(--primary); }
 /* Trim timeline: frames, the kept part between two jade handles, the playhead and
    the keyframe the fast trim starts at (yellow, dashed). */
@@ -291,10 +397,101 @@ body.player-full .stage { position: fixed; inset: 0; z-index: 50; border: 0; bor
 .timeline-handle { position: absolute; top: -4px; bottom: -4px; width: 12px; margin-left: -6px; border-radius: 4px; background: var(--primary); cursor: ew-resize; }
 .timeline-handle::after { content: ""; position: absolute; left: 4px; top: 22px; bottom: 22px; width: 4px; border-left: 1px solid var(--on-primary); border-right: 1px solid var(--on-primary); }
 .timeline-handle:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }
+.timeline-handle.away { opacity: 0; pointer-events: none; }
+
+/* A session in the viewer (spec library.sessions; the look of the prototype the owner
+   approved): the trim bar shows a few minutes, with a pin per marker over it; under it,
+   thinner, the whole session, with a stroke per marker and a frame around those minutes. */
+/* B, × and Undo speak through the toast, also in full screen. */
+body:has(#view-viewer.session:not([hidden])) .toast { z-index: 60; }
+.session .viewer-pane { overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.session .stage { min-height: 120px; }
+.session .trim { gap: 0; }
+.session .trim-info { flex-wrap: wrap; align-items: center; min-height: 34px; margin: 8px 0; }
+.session .trim-info .hint { flex: 1 1 200px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: 16px; }
+.session .trim-info .segmented { flex: none; }
+.session .trim-summary:empty { display: none; }
+.session .timeline-strip { position: relative; display: block; }
+.session .timeline-strip img { position: absolute; top: 0; height: 100%; background: var(--surface); }
+/* While its picture is made: an img with no src gets an outline from the browser. */
+[data-still]:not([src]) { content: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>"); }
+.pins { position: relative; z-index: 1; height: 22px; pointer-events: none; }
+.pin { position: absolute; top: 0; display: flex; align-items: center; justify-content: center; gap: 3px; min-width: 18px; height: 18px; padding: 0 3px; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); color: var(--soft); font: 500 11px var(--mono); transform: translateX(-50%); cursor: pointer; pointer-events: auto; }
+.pin::after { content: ""; position: absolute; top: 100%; left: 50%; width: 1px; height: 60px; margin-left: -0.5px; background: currentColor; opacity: 0.45; pointer-events: none; }
+.pin:hover { z-index: 2; border-color: var(--soft); color: var(--text); }
+.pin.current { z-index: 3; border-color: var(--primary); background: var(--primary); color: var(--on-primary); }
+.pin.current::after { background: var(--primary); opacity: 1; }
+.pin.achievement { color: var(--trophy); }
+.pin.achievement:hover { border-color: var(--trophy); }
+.pin.achievement.current { border-color: var(--trophy); background: var(--trophy); color: var(--ground); }
+.pin.achievement.current::after { background: var(--trophy); }
+.pin-menu { position: absolute; z-index: 10; bottom: calc(100% + 6px); display: flex; flex-direction: column; gap: 2px; min-width: 150px; max-height: 220px; padding: 6px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); transform: translateX(-50%); pointer-events: auto; }
+.pin-menu button { flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: 0; border-radius: 4px; background: transparent; color: var(--soft); text-align: left; cursor: pointer; }
+.pin-menu button:hover, .pin-menu button:focus-visible { background: var(--line); color: var(--text); }
+.pin-menu .achievement svg { color: var(--trophy); }
+.pin-menu-name { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ticks { position: relative; height: 16px; font: 11px var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; pointer-events: none; }
+.ticks span { position: absolute; top: 3px; transform: translateX(-50%); white-space: nowrap; }
+.ticks .last { left: 100%; transform: translateX(-100%); }
+.session-bar { user-select: none; touch-action: none; }
+.session-bar .pins { height: 12px; }
+.stroke { position: absolute; top: 1px; width: 9px; height: 11px; margin-left: -4.5px; padding: 0; border: 0; background: transparent; cursor: pointer; pointer-events: auto; }
+.stroke::after { content: ""; position: absolute; top: 0; left: 50%; width: 2px; height: 22px; margin-left: -1px; background: var(--muted); pointer-events: none; }
+.stroke:hover::after, .stroke.hot::after, .stroke.current::after { width: 4px; margin-left: -2px; background: var(--primary); }
+.stroke.achievement::after { background: var(--trophy); }
+.session-track { position: relative; height: 12px; border-radius: 3px; background: var(--raised); cursor: pointer; }
+.session-played { position: absolute; inset: 0 auto 0 0; border-radius: 3px 0 0 3px; background: rgba(238, 240, 248, 0.1); pointer-events: none; }
+.session-selection { position: absolute; top: 0; bottom: 0; min-width: 3px; background: var(--primary); pointer-events: none; }
+.session-view { position: absolute; top: -4px; bottom: -4px; min-width: 18px; border: 1px solid var(--soft); border-radius: 4px; background: rgba(238, 240, 248, 0.08); cursor: grab; }
+.session-view:active { cursor: grabbing; }
+.view-edge { position: absolute; top: -2px; bottom: -2px; width: 7px; border-radius: 3px; background: var(--soft); cursor: ew-resize; }
+.view-edge[data-edge="start"] { left: -4px; }
+.view-edge[data-edge="end"] { right: -4px; }
+.session-head { position: absolute; top: -5px; bottom: -5px; width: 2px; margin-left: -1px; background: var(--text); pointer-events: none; }
+.segmented button { padding: 5px 9px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap; cursor: pointer; }
+.segmented button:hover { color: var(--text); }
+.segmented button[aria-pressed="true"] { color: var(--primary); font-weight: 600; }
+.small-btn { flex: none; height: 26px; margin-right: auto; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--soft); font-size: 13px; white-space: nowrap; cursor: pointer; }
+.small-btn:hover { border-color: var(--muted); color: var(--text); }
+/* The start and the end: ‹ and › move them one frame, the middle puts them at the moment shown. */
+.stepper { display: inline-flex; align-items: stretch; height: 36px; border: 1px solid var(--line); border-radius: 6px; background: var(--raised); }
+.stepper button { padding: 0 8px; border: 0; background: transparent; color: var(--muted); font: 500 13px var(--mono); cursor: pointer; }
+.stepper button:hover:not(:disabled) { color: var(--text); }
+.stepper button:disabled { opacity: 0.45; cursor: default; }
+.stepper .stepper-edge { padding: 0 8px; border-inline: 1px solid var(--line); color: var(--text); font: 500 13px var(--sans); }
+.stepper b { font: 500 12px var(--mono); color: var(--soft); font-variant-numeric: tabular-nums; }
+.stepper b:not(:empty) { margin-left: 4px; }
+.stepper kbd { background: var(--ground); }
 
 /* Viewer details */
 .details { flex: none; display: flex; flex-direction: column; gap: 18px; width: 310px; padding: 18px; border-left: 1px solid var(--line); overflow-y: auto; }
 .detail-block { display: flex; flex-direction: column; gap: 8px; }
+/* A session's panel: its markers in one tab, the details in the other. What was saved or
+   failed (.viewer-status) is under both. */
+.session .details { width: 330px; }
+.details-tabs { flex: none; position: sticky; z-index: 1; top: -18px; display: flex; margin: -18px -18px 0; border-bottom: 1px solid var(--line); background: var(--ground); }
+.details-tabs button { flex: 1; padding: 14px 10px 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font-weight: 600; cursor: pointer; }
+.details-tabs button[aria-selected="true"] { color: var(--text); }
+.details-tabs button[aria-selected="true"]::before { inset: auto 0 -2px; height: 2px; border-radius: 0; background: var(--primary); }
+.details-tabs button:focus-visible { outline-offset: -3px; }
+.details.markers { gap: 12px; overflow: hidden; }
+.details.markers > :not(.details-tabs, .markers-panel, .viewer-status) { display: none; }
+.markers-panel { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; gap: 10px; margin: 0 -6px; }
+.markers-panel .hint { margin: 0; font-size: 13px; color: var(--muted); }
+.marker-add { flex: none; justify-content: center; }
+.marker-list { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; overflow-y: auto; list-style: none; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.marker-row { flex: none; position: relative; display: flex; align-items: center; border: 1px solid transparent; border-radius: 6px; }
+.marker-row:hover { background: var(--surface); }
+.marker-row.current { border-color: var(--primary); background: var(--primary-soft); }
+.marker-pick { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 10px; padding: 6px; border: 0; border-radius: 6px; background: transparent; text-align: left; cursor: pointer; }
+.marker-pick:focus-visible { outline-offset: -2px; }
+.marker-pick img { flex: none; width: 72px; height: 40px; border-radius: 4px; background: var(--raised); object-fit: cover; }
+.marker-text { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
+.marker-text b { font: 500 13px var(--mono); color: var(--text); font-variant-numeric: tabular-nums; }
+.marker-achievement { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--trophy); overflow-wrap: anywhere; }
+.marker-remove { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; margin-right: 6px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--muted); cursor: pointer; opacity: 0; }
+.marker-row:hover .marker-remove, .marker-row.current .marker-remove, .marker-row:focus-within .marker-remove { opacity: 1; }
+.marker-remove:hover { background: var(--danger-bg); color: var(--danger-text); }
 .detail-game { display: flex; align-items: center; gap: 10px; padding: 6px 8px; margin: 0 -8px; border: 0; border-radius: 6px; background: transparent; text-align: left; cursor: pointer; }
 .detail-game:hover { background: var(--surface); }
 .detail-game-name { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
@@ -412,7 +609,7 @@ kbd.hotkey.capturing { border: 1px dashed var(--primary); background: var(--grou
 .activity time { flex: none; font: 12px var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; }
 .activity .icon { flex: none; width: 18px; height: 18px; color: var(--muted); }
 .activity .clip .icon { color: var(--accent); }
-.activity .shot .icon { color: var(--primary); }
+.activity .marker .icon, .activity .shot .icon { color: var(--primary); }
 .activity .bad .icon, .activity .bad span { color: var(--danger-text); }
 .activity span { min-width: 0; overflow-wrap: anywhere; }
 .empty { color: var(--muted); }
@@ -421,7 +618,9 @@ kbd.hotkey.capturing { border: 1px dashed var(--primary); background: var(--grou
 @media (max-width: 1080px) {
   .side { width: 200px; }
   .filter-bar .search { width: 180px; }
-  .details { width: 260px; }
+  .details, .session .details { width: 260px; }
 }
 
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+/* Nothing moves: with the option off, with Windows' animation effects off and until the
+   settings are read (motion.js). "*" alone leaves the ::before and the ::after moving. */
+.still, .still *, .still *::before, .still *::after { transition: none !important; animation: none !important; }

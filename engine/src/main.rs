@@ -37,19 +37,24 @@
 //!                               mix <game|game-mic|pc-mic> | probe [on|off] |
 //!                               mic [retry|on|off|device <id>|noise <off|speex|rnnoise>] |
 //!                               mics | crash |
-//!                               simulate device|stall|stall-hang | quit
+//!                               session start <full path>|stop |
+//!                               simulate device|stall|stall-hang|encoder | quit
 //!                               (without --script or --rpc, commands are read from stdin)
 //! Logs (libobs and the engine's own) always go to stderr, and so does the report of
 //! an unhandled exception (crash.rs; `crash` and the `crash` request cause one, for tests).
 //! The health watch (health.rs) ends the engine with its own exit code when the
-//! graphics device is lost (60), the replay buffer gets no video (61) or the GPU to
-//! render on changed (62); `simulate` and the `simulateHealth` request fake the first
-//! two, for tests. The request watch (hang.rs) writes the stack of every thread when
+//! graphics device is lost (60), a recording gets no video (61), the GPU to render on
+//! changed (62) or an encoder fails (63); `simulate` and the `simulateHealth` request
+//! fake all but the change of GPU, for tests. The request watch (hang.rs) writes the stack of every thread when
 //! a request of the app runs for 40 s; the `simulateHang` request holds the request
 //! thread for a given time, for tests, and `ping` is the light request the app
-//! sends after a clip request expired (A38). While the replay buffer records, the
-//! frame watch (frames.rs) writes a line for each minute in which the encoder
+//! sends after a clip request expired (A38). While the replay buffer or a session
+//! records, the frame watch (frames.rs) writes a line for each minute in which the encoder
 //! skipped more than 5% of the frames, and one when it is back at 5% or less (A37).
+//!
+//! `startSession` and `stopSession` record a whole session to one MP4 file, apart from
+//! the replay buffer (session.rs); `status` has the session being recorded, and the
+//! `session` notification says when its file is complete, with the error if one ended it.
 //!
 //! libobs and its plugins come from Laurel's own OBS runtime, staged by
 //! tools/obs-runtime.py: the engine runs from `<runtime>\bin\64bit`, next to obs.dll.
@@ -74,6 +79,7 @@ mod hook_stop;
 mod obs;
 mod recorder;
 mod rpc;
+mod session;
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -88,7 +94,7 @@ use serde_json::{json, Value};
 /// Plugins required by the MVP specs. Frontend-only plugins of an OBS install must
 /// not be loaded by a headless host (see wiki/projeto/fase-3-pocs.md). The runtime
 /// ships only these (MODULES in tools/obs-runtime.py).
-const MODULES: &[&str] = &["win-capture", "win-wasapi", "obs-ffmpeg", "obs-x264", "obs-nvenc", "obs-qsv11", "obs-filters"];
+const MODULES: &[&str] = &["win-capture", "win-wasapi", "obs-ffmpeg", "obs-x264", "obs-nvenc", "obs-qsv11", "obs-filters", "obs-outputs"];
 
 struct Args {
     obs_root: PathBuf,
@@ -514,7 +520,11 @@ fn run(args: Args) -> Result<i32, String> {
     if args.rpc {
         let (tx, events) = channel::<rpc::Event<health::Problem>>();
         rpc::read_stdin(tx.clone());
-        let watch = health::start(rec.weak_output(), auto_adapter, move |problem| {
+        let own = tx.clone();
+        session::when_ended(move || {
+            let _ = own.send(rpc::Event::Own(SESSION_ENDED));
+        });
+        let watch = health::start(rec.watched_outputs(), auto_adapter, move |problem| {
             let _ = tx.send(rpc::Event::Stop(problem));
         });
         let dirs = Dirs { clips: clips_dir, screenshots: shots_dir, thumbnails: thumbs_dir };
@@ -548,7 +558,7 @@ fn run(args: Args) -> Result<i32, String> {
     }
 
     let (tx, problems) = channel::<health::Problem>();
-    let watch = health::start(rec.weak_output(), auto_adapter, move |problem| {
+    let watch = health::start(rec.watched_outputs(), auto_adapter, move |problem| {
         let _ = tx.send(problem);
     });
     let mut problem = None;
@@ -562,6 +572,8 @@ fn run(args: Args) -> Result<i32, String> {
             problem = Some(p);
             break;
         }
+        // A session may have ended by an error since the last command.
+        rec.follow_recording();
         let mut parts = cmd.split_whitespace();
         match parts.next() {
             None => {}
@@ -633,6 +645,16 @@ fn run(args: Args) -> Result<i32, String> {
                 std::thread::sleep(Duration::from_millis(200));
                 log!("[laurel] microphone state at {:.1}s: {}", started.elapsed().as_secs_f64(), rec.microphone());
             }
+            Some("session") => {
+                let result = match cmd.trim_start()["session".len()..].trim().strip_prefix("start") {
+                    Some(path) => rec.start_session(Path::new(path.trim())),
+                    None => rec.stop_session(),
+                };
+                match result {
+                    Ok(()) => log!("[laurel] session at {:.1}s: {}", started.elapsed().as_secs_f64(), rec.session_state()),
+                    Err(e) => log!("[laurel] session failed: {e}"),
+                }
+            }
             Some("mics") => log!("[laurel] microphones: {}", microphone_list()),
             Some("crash") => crash::deliberate(),
             Some("simulate") => {
@@ -673,10 +695,25 @@ fn game_json(game: Option<GameInfo>) -> Value {
     game.map_or(Value::Null, |g| json!({ "title": g.title, "class": g.class, "exe": g.exe }))
 }
 
+/// What the engine asks of itself when a session ended (rpc::Event::Own).
+const SESSION_ENDED: &str = "sessionEnded";
+
 struct Dirs {
     clips: PathBuf,
     screenshots: PathBuf,
     thumbnails: PathBuf,
+}
+
+/// Runs a request that may start the encoders. When it changed the encoder, the app
+/// is told: of a fallback to tell the player (spec quality.encoding), and of OBS's
+/// copy through memory only for the state (A28).
+fn telling_encoder(rec: &mut Recorder, request: impl FnOnce(&mut Recorder) -> Result<(), String>) -> Result<(), String> {
+    let before = (rec.encoder().to_string(), rec.encoder_copy());
+    let result = request(rec);
+    if rec.encoder() != before.0 || rec.encoder_copy() != before.1 {
+        rpc::notify("encoder", json!({ "encoder": rec.encoder(), "encoderFallbacks": fallbacks_json(rec), "encoderCopy": rec.encoder_copy() }));
+    }
+    result
 }
 
 /// Answers the app's requests (see rpc.rs) until it disconnects or asks to quit, or
@@ -698,6 +735,7 @@ fn serve_app(obs: &Obs, rec: &mut Recorder, args: &Args, dirs: &Dirs, events: st
                     "totalFrames": s.total_frames,
                     "outputDropped": rec.frames_dropped(),
                     "recording": rec.active(),
+                    "session": rec.session_state(),
                     "encoder": rec.encoder(),
                     "cursor": rec.cursor(),
                     "game": game_json(rec.game()),
@@ -814,14 +852,19 @@ fn serve_app(obs: &Obs, rec: &mut Recorder, args: &Args, dirs: &Dirs, events: st
             "setRecording" => {
                 // Pauses or resumes the replay buffer (low disk space, record.toggle).
                 let enabled = params.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                let before = (rec.encoder().to_string(), rec.encoder_copy());
-                let result = rec.set_recording(enabled).map(|_| json!({ "recording": rec.active(), "encoder": rec.encoder() }));
-                if rec.encoder() != before.0 || rec.encoder_copy() != before.1 {
-                    // A fallback while resuming (spec quality.encoding): the app tells the
-                    // player. A28: OBS's copy through memory only goes to the state.
-                    rpc::notify("encoder", json!({ "encoder": rec.encoder(), "encoderFallbacks": fallbacks_json(rec), "encoderCopy": rec.encoder_copy() }));
-                }
-                result
+                telling_encoder(rec, |rec| rec.set_recording(enabled)).map(|_| json!({ "recording": rec.active(), "encoder": rec.encoder() }))
+            }
+            // Spec record.full-session: a whole session to one file, apart from the
+            // replay buffer. The answer of a stop comes before the file is complete;
+            // the "session" notification says when it is.
+            "startSession" => {
+                let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
+                telling_encoder(rec, |rec| rec.start_session(Path::new(path))).map(|_| json!({ "session": rec.session_state(), "encoder": rec.encoder() }))
+            }
+            "stopSession" => rec.stop_session().map(|_| json!({ "session": rec.session_state() })),
+            SESSION_ENDED => {
+                rec.follow_recording();
+                Ok(Value::Null)
             }
             "shutdown" => return (Ok(Value::Null), rpc::Flow::Quit),
             other => Err(format!("method not found: {other}")),

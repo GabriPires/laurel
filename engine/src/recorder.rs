@@ -1,9 +1,10 @@
 //! Recording pipeline for PoC-E1: one capture source, game and microphone audio
-//! on separate tracks plus the mix the user chose, one video encoder and a libobs
-//! replay buffer.
+//! on separate tracks plus the mix the user chose, one video encoder, a libobs
+//! replay buffer and the output of whole sessions (session.rs). The two outputs share
+//! the encoders and run apart: the app says which one records.
 //!
-//! Specs: capture.*, record.replay-buffer, record.buffer-storage, record.screenshots,
-//! quality.encoding, quality.container, audio.* (wiki/specs/).
+//! Specs: capture.*, record.replay-buffer, record.buffer-storage, record.full-session,
+//! record.screenshots, quality.encoding, quality.container, audio.* (wiki/specs/).
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -18,8 +19,9 @@ use crate::frames;
 use crate::hook_stop;
 use crate::obs::{
     clear_output_channel, cstr, encoder_takes_textures, ffi, list_source_property, opt_string, watch_audio_events, watch_shared_texture_failures, AudioEvent, Data,
-    Encoder, Obs, Output, Scene, SharedSource, Source, WeakOutput, take_nvenc_texture_failure,
+    Encoder, Obs, Output, Scene, SharedSource, Source, WatchedOutput, note_stop_signal, take_nvenc_texture_failure,
 };
+use crate::session::{NewFile, SessionOutput};
 
 const VIDEO_CHANNEL: u32 = 0;
 const GAME_AUDIO_CHANNEL: u32 = 1;
@@ -557,11 +559,14 @@ pub struct RecorderConfig {
 }
 
 pub struct Recorder {
-    // Field order matters for drop: output first, then encoders, then sources.
+    // Field order matters for drop: outputs first, then encoders, then sources.
+    /// The replay buffer.
     output: Option<Output>,
     /// Whether the output was told to stop and not started since: OBS keeps it
     /// active for a moment longer (see set_recording).
     stopping: bool,
+    /// The recording of whole sessions (spec record.full-session).
+    session: Option<SessionOutput>,
     video: Option<Encoder>,
     _encoders: Vec<Encoder>,
     game_audio: Option<Source>,
@@ -609,13 +614,23 @@ pub struct Recorder {
     fallbacks: Vec<(String, String)>,
     /// A28: the NVENC encoder OBS rerouted the texture encoder to, and why.
     encoder_copy: Option<(String, String)>,
-    /// A37: the watch on the frames the encoder skips, with the replay buffer.
+    /// A37: the watch on the frames the encoder skips, while an output records.
     frames: Option<frames::Watch>,
 }
 
 unsafe extern "C" fn on_replay_saved(data: *mut c_void, _cd: *mut ffi::calldata_t) {
     let tx = &*(data as *const Sender<()>);
     let _ = tx.send(());
+}
+
+/// The replay buffer's "stop" signal, only for what note_stop_signal does with it.
+unsafe extern "C" fn on_replay_stopped(_data: *mut c_void, cd: *mut ffi::calldata_t) {
+    let _ = note_stop_signal(cd);
+}
+
+/// The two outputs, for the threads that watch them.
+fn watched(replay_buffer: &Output, session: &SessionOutput) -> Vec<WatchedOutput> {
+    vec![replay_buffer.watched("replay buffer", || false), session.watched()]
 }
 
 impl Recorder {
@@ -643,6 +658,7 @@ impl Recorder {
             return Ok(Recorder {
                 output: None,
                 stopping: false,
+                session: None,
                 video: None,
                 _encoders: vec![],
                 game_audio: None,
@@ -721,19 +737,24 @@ impl Recorder {
             .int("max_time_sec", cfg.buffer_secs + KEYINT_SECS)
             // Size cap with headroom over bitrate * duration (video plus audio).
             .int("max_size_mb", (cfg.bitrate_kbps + 640) * (cfg.buffer_secs + KEYINT_SECS) * 2 / 8 / 1000 + 64);
-        let output = Output::new("replay_buffer", "replay-buffer", &out_settings)?;
         for (track, mask) in track_masks.iter().enumerate() {
             let mixer = mask.trailing_zeros() as usize;
             let aenc = Encoder::audio("ffmpeg_aac", &format!("audio-track-{}", track + 1), &Data::new().int("bitrate", 160), mixer)?;
-            output.set_audio_encoder(&aenc, track);
             encoders.push(aenc);
         }
+        let output = Output::new("replay_buffer", "replay-buffer", &out_settings)?;
+        for (track, encoder) in encoders.iter().enumerate() {
+            output.set_audio_encoder(encoder, track);
+        }
         output.connect("saved", on_replay_saved, saved_tx.cast());
-        let frames = Some(frames::start(output.weak()));
+        output.connect("stop", on_replay_stopped, std::ptr::null_mut());
+        let session = SessionOutput::new(&encoders)?;
+        let frames = Some(frames::start(watched(&output, &session)));
 
         let mut rec = Recorder {
             output: Some(output),
             stopping: false,
+            session: Some(session),
             video: None,
             _encoders: encoders,
             game_audio,
@@ -777,13 +798,12 @@ impl Recorder {
         Ok(rec)
     }
 
-    /// Puts the first video encoder that can be created on the output.
+    /// Puts the first video encoder that can be created on the outputs.
     fn first_video_encoder(&mut self) -> Result<(), String> {
         let first = self.video_choices.first().map(|c| Encoder::video(&c.id, "video", &c.settings));
         match first {
             Some(Ok(enc)) => {
-                self.output()?.set_video_encoder(&enc);
-                self.video = Some(enc);
+                self.set_video_encoder(enc);
                 Ok(())
             }
             Some(Err(e)) => {
@@ -801,8 +821,7 @@ impl Recorder {
             let id = self.video_choices[self.video_index].id.clone();
             match Encoder::video(&id, "video", &self.video_choices[self.video_index].settings) {
                 Ok(enc) => {
-                    self.output()?.set_video_encoder(&enc);
-                    self.video = Some(enc);
+                    self.set_video_encoder(enc);
                     log!("[laurel] video encoder now {id}");
                     return Ok(true);
                 }
@@ -812,16 +831,40 @@ impl Recorder {
         Ok(false)
     }
 
-    /// Starts the replay buffer. A video encoder that cannot start (no such GPU, a
-    /// codec the GPU lacks, frames on another GPU) gives way to the next choice
-    /// (spec quality.encoding); the reasons are kept for the app. obs_output_start
-    /// itself waits for a stop under way to end (obs_output_actual_start in OBS's
-    /// obs-output.c).
-    fn start_output(&mut self) -> Result<(), String> {
+    /// Both outputs use the same encoder. OBS refuses it on an output that runs, and
+    /// then the encoder runs too and none is being replaced.
+    fn set_video_encoder(&mut self, enc: Encoder) {
+        for output in self.output.iter().chain(self.session.as_ref().map(SessionOutput::output)) {
+            output.set_video_encoder(&enc);
+        }
+        self.video = Some(enc);
+    }
+
+    /// Waits for the outputs that are ending. Their encoders stop with the last of
+    /// them, and an output that starts right then may find an encoder that OBS says
+    /// is ready and that is being shut down: it would record nothing. The wait has no
+    /// limit of its own: if the end never comes (A25), health.rs ends the engine.
+    fn settle_outputs(&mut self) {
+        if let Some(output) = self.output.as_ref().filter(|_| !self.stays_active()) {
+            output.settle();
+        }
+        if let Some(session) = self.session.as_ref().filter(|s| !s.records()) {
+            session.settle();
+        }
         self.stopping = false;
+    }
+
+    /// Starts the encoders, with the outputs settled. A video encoder that cannot
+    /// start (no such GPU, a codec the GPU lacks, frames on another GPU) gives way to
+    /// the next choice (spec quality.encoding); the reasons are kept for the app. With
+    /// an output running, its encoders run too, and there is nothing to start.
+    fn start_encoders(&mut self) -> Result<(), String> {
+        if self.stays_active() || self.session_records() {
+            return Ok(());
+        }
         loop {
             let _ = take_nvenc_texture_failure();
-            let error = match self.output()?.start() {
+            let error = match self.output()?.initialize_encoders() {
                 Ok(()) => {
                     self.note_encoder_copy();
                     return Ok(());
@@ -837,9 +880,16 @@ impl Recorder {
         }
     }
 
+    /// Starts the replay buffer, once a stop under way has ended.
+    fn start_output(&mut self) -> Result<(), String> {
+        self.settle_outputs();
+        self.start_encoders()?;
+        self.output()?.start().map_err(|e| format!("the replay buffer could not start: {}", e.unwrap_or_else(|| "OBS gave no reason".into())))
+    }
+
     /// A28: an NVENC texture encoder that started may have been rerouted by OBS to
     /// the NVENC encoder that copies each frame through system memory; obs-nvenc
-    /// logs why while the output starts, and nothing else tells.
+    /// logs why while the encoder starts, and nothing else tells.
     fn note_encoder_copy(&mut self) {
         let id = self.encoder().to_string();
         let reason = take_nvenc_texture_failure().filter(|_| id.starts_with("obs_nvenc") && id.ends_with("_tex"));
@@ -882,7 +932,8 @@ impl Recorder {
     /// at once, and OBS ends the output a moment later (0.3 to 0.9 s, by the
     /// encoder), still active until then. A start meanwhile waits for that end and
     /// records again (issue #31), so the last request counts. The wait has no limit
-    /// of its own: if the stop never ends (A25), health.rs ends the engine.
+    /// of its own: if the stop never ends (A25), health.rs ends the engine. A session
+    /// is apart from this (see start_session).
     pub fn set_recording(&mut self, enabled: bool) -> Result<(), String> {
         self.output()?; // with --no-output, a stop fails too
         let result = match (enabled, self.stays_active()) {
@@ -900,13 +951,58 @@ impl Recorder {
         Ok(())
     }
 
+    /// Starts to record a session to `path`, a new file in a folder that is created
+    /// when it is missing (spec record.full-session), whether the replay buffer runs
+    /// or not. As with the replay buffer, the last request counts (issue #31): a
+    /// start while a session is ending waits for its end. The same request again
+    /// changes nothing, and one for another file while a session records is refused.
+    pub fn start_session(&mut self, path: &Path) -> Result<(), String> {
+        if !path.is_absolute() {
+            return Err(format!("not a full path: {}", path.display()));
+        }
+        if !self.session()?.wants_start(path)? {
+            return Ok(());
+        }
+        self.settle_outputs();
+        let file = NewFile::create(path)?;
+        self.start_encoders()?;
+        self.session()?.start(&file)?;
+        file.keep();
+        self.follow_recording();
+        log!("[laurel] session recording to {}", path.display());
+        Ok(())
+    }
+
+    /// Tells the session to stop. It ends a moment later, when its file is complete
+    /// (session.rs tells the app then); with none recording, there is nothing to do.
+    pub fn stop_session(&mut self) -> Result<(), String> {
+        let session = self.session()?;
+        if session.records() {
+            session.stop();
+            log!("[laurel] session told to stop");
+        }
+        self.follow_recording();
+        Ok(())
+    }
+
+    /// The session being recorded or ending, for the app's `status`, or null.
+    pub fn session_state(&self) -> Value {
+        self.session.as_ref().map_or(Value::Null, SessionOutput::json)
+    }
+
+    fn session_records(&self) -> bool {
+        self.session.as_ref().is_some_and(SessionOutput::records)
+    }
+
     /// Tells the microphone's thread whether the recorder records a game or the
-    /// screen: the microphone is open only then (A20 of the stability tests), and
-    /// closes as soon as the replay buffer is told to stop (issue #31).
+    /// screen, in the replay buffer or in a session: the microphone is open only then
+    /// (A20 of the stability tests), and closes as soon as the last of them is told to
+    /// stop (issue #31). A session can also end by an error, with no request to the
+    /// recorder: the thread that owns it calls this then (session::when_ended).
     /// Also keeps the frame watch's description of what is recorded (A37): every
     /// change of the capture or of the encoder ends here.
-    fn follow_recording(&mut self) {
-        let now = self.stays_active() && !matches!(self.target, Capture::None);
+    pub fn follow_recording(&mut self) {
+        let now = (self.stays_active() || self.session_records()) && !matches!(self.target, Capture::None);
         if now != self.mic_recording {
             self.mic_recording = now;
             self.send_mic(AudioEvent::Recording(now));
@@ -1146,6 +1242,10 @@ impl Recorder {
         self.output.as_ref().ok_or_else(|| "not recording (--no-output)".to_string())
     }
 
+    fn session(&self) -> Result<&SessionOutput, String> {
+        self.session.as_ref().ok_or_else(|| "not recording (--no-output)".to_string())
+    }
+
     pub fn capture_size(&self) -> (u32, u32) {
         self.capture.as_ref().map_or((0, 0), Source::size)
     }
@@ -1211,14 +1311,19 @@ impl Recorder {
         self.active() && !self.stopping
     }
 
-    /// The replay buffer, for the health watch (A25), if there is one.
-    pub fn weak_output(&self) -> Option<WeakOutput> {
-        self.output.as_ref().map(Output::weak)
+    /// The outputs, for the health watch (A25); none with --no-output.
+    pub fn watched_outputs(&self) -> Vec<WatchedOutput> {
+        self.output.as_ref().zip(self.session.as_ref()).map_or(vec![], |(output, session)| watched(output, session))
     }
 }
 
 impl Drop for Recorder {
     fn drop(&mut self) {
+        // First, while everything it records is still there; its file is complete once
+        // the field is dropped.
+        if let Some(session) = self.session.as_ref().filter(|s| s.records()) {
+            session.stop();
+        }
         if let Some(frames) = self.frames.take() {
             frames.stop();
         }
@@ -1346,7 +1451,7 @@ pub fn format_stats(obs: &Obs, rec: &Recorder) -> String {
     let s = obs.stats();
     let (cw, ch) = rec.capture_size();
     format!(
-        "capture={cw}x{ch} active_fps={:.2} avg_frame_ms={:.3} lagged={} skipped={}/{} output_dropped={} output_active={} encoder={}{} recording=\"{}\"",
+        "capture={cw}x{ch} active_fps={:.2} avg_frame_ms={:.3} lagged={} skipped={}/{} output_dropped={} output_active={} encoder={}{} recording=\"{}\" session={}",
         s.active_fps,
         s.average_frame_time_ms,
         s.lagged_frames,
@@ -1358,7 +1463,8 @@ pub fn format_stats(obs: &Obs, rec: &Recorder) -> String {
         // A28: the encoder OBS uses in place of a texture encoder that could not start.
         rec.encoder_copy.as_ref().map_or(String::new(), |(copy, _)| format!(" (as {copy})")),
         // A37: what the frame watch's lines would say is recorded.
-        rec.recording_description()
+        rec.recording_description(),
+        rec.session_state()
     )
 }
 

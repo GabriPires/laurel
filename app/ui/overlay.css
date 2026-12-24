@@ -33,13 +33,14 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 
 .toast.clip { border-color: var(--accent-line); }
 .toast.clip svg { color: var(--accent); }
-.toast.auto-clip { border-color: var(--trophy-line); }
-.toast.auto-clip svg { color: var(--trophy); }
-.toast.screenshot svg, .toast.info svg { color: var(--primary); }
+.toast.auto-clip, .toast.auto-marker { border-color: var(--trophy-line); }
+.toast.auto-clip svg, .toast.auto-marker svg { color: var(--trophy); }
+.toast.marker svg, .toast.screenshot svg, .toast.info svg { color: var(--primary); }
 .toast.error { border-color: var(--danger-line); background: var(--danger-bg); }
 .toast.error svg { color: var(--danger); }
 .toast.error .detail { color: var(--danger-text); }
 
 @keyframes enter { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: none; } }
 @keyframes leave { to { opacity: 0; transform: translateY(-8px); } }
+.toast.still { animation: none; }
 @media (prefers-reduced-motion: reduce) { .toast, .toast.leaving { animation: none; } }

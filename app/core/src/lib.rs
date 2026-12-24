@@ -9,13 +9,16 @@
 // The settings JSON (settings.rs) has more fields than json! expands by default.
 #![recursion_limit = "256"]
 
+pub mod achievements;
 pub mod games;
 pub mod hotkeys;
 pub mod library;
 pub mod log;
 pub mod media;
 pub mod mp4;
+pub mod recovery;
 pub mod recycle_bin;
+pub mod sessions;
 pub mod settings;
 pub mod storage;
 pub mod stores;

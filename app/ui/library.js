@@ -1,11 +1,13 @@
 // Library, the home screen (specs library.browse, library.thumbnails, edit.trim,
-// share.local, library.trash, library.tags): a side panel with All, Clips,
-// Screenshots, Kept, Recently deleted, the games, the tags and the storage used; a
-// grid of clips and screenshots grouped by day, sorted and searched (by game, file
+// share.local, library.trash, library.tags, library.sessions): a side panel with All,
+// Clips, Sessions, Screenshots, Kept, Recently deleted, the games, the tags and the
+// storage used; a grid of the items grouped by day, sorted and searched (by game, file
 // name, achievement or tag), with a muted preview of a clip under the
 // pointer, where several items can be selected and kept, deleted or restored at
 // once; and the viewer, with Laurel's own player, the previous and next item, the
-// trim under the video and the details and actions on the right, Delete included.
+// trim under the video and the details and actions on the right, Delete included. What
+// the viewer has only for a session is in session.js, and the rules of the trim that need
+// no page in trim-bar.js.
 // Deleted items wait in Recently deleted for the days chosen in Storage, and Undo
 // brings them back right after a delete.
 const { convertFileSrc } = window.__TAURI__.core;
@@ -22,7 +24,7 @@ const library = { items: [], deleted: [], tagCounts: {}, filter: { type: 'all' }
 // holds both.
 const tagPicker = { target: null, button: null, box: null };
 
-const typeTitle = (type) => ({ all: t('All'), clip: t('Clips'), screenshot: t('Screenshots'), kept: t('Kept'), achievement: t('Achievements'), deleted: t('Recently deleted') })[type];
+const typeTitle = (type) => ({ all: t('All'), clip: t('Clips'), session: t('Sessions'), screenshot: t('Screenshots'), kept: t('Kept'), achievement: t('Achievements'), deleted: t('Recently deleted') })[type];
 // One icon for every tag in the side panel: the tags have no icon of their own.
 const TAG_ICON = '<path d="M4 4h7l9 9-7 7-9-9z"/><circle cx="8" cy="8" r="1.4"/>';
 const TROPHY = '<path d="M8 4h8v5a4 4 0 01-8 0V4z"/><path d="M8 6H5.5a2.5 2.5 0 002.7 3.5M16 6h2.5a2.5 2.5 0 01-2.7 3.5"/><path d="M12 13v4M8.5 20h7M10 17h4"/>';
@@ -31,25 +33,26 @@ const deletedDays = () => settings?.deletedDays ?? 7;
 // Whole days before a deleted item goes for good, at least one.
 const daysLeft = (item) => Math.max(1, Math.ceil((item.deletedMs + deletedDays() * DAY_MS - Date.now()) / DAY_MS));
 const inTrash = () => library.filter.type === 'deleted';
-// Where items deleted for good end up, by the Storage setting.
-const goneNote = () => (settings?.recycle === false ? t('This cannot be undone.') : t('They go to the Windows Recycle Bin.'));
+// What becomes of these items once deleted for good (gone-note.js).
+function goneNoteOf(items) {
+  const sessions = items.filter((item) => item.kind === 'session');
+  const size = fmtSize(sessions.reduce((sum, item) => sum + item.size, 0));
+  return goneNote({ items: items.length, sessions: sessions.length, size }, settings?.recycle !== false);
+}
 const UNKNOWN_GAME = t('Unknown game');
 
-function fmtDuration(ms) {
-  const s = Math.round(ms / 1000);
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+// "0:31" or, from an hour on, "3:04:27", with `digits` decimals of a second.
+function fmtClock(sec, digits) {
+  const units = 10 ** digits;
+  const whole = Math.round(sec * units);
+  const [h, m] = [Math.floor(whole / (3600 * units)), Math.floor(whole / (60 * units)) % 60];
+  const s = ((whole % (60 * units)) / units).toFixed(digits).padStart(digits ? digits + 3 : 2, '0').replace('.', DECIMAL);
+  return h ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`;
 }
-
-function fmtSeconds(sec) {
-  const m = Math.floor(sec / 60);
-  return `${m}:${(sec - m * 60).toFixed(1).padStart(4, '0').replace('.', DECIMAL)}`;
-}
-
+const fmtDuration = (ms) => fmtClock(ms / 1000, 0);
+const fmtSeconds = (sec) => fmtClock(sec, 1);
 // Seconds with hundredths, for the trim marks.
-function fmtSeconds2(sec) {
-  const m = Math.floor(sec / 60);
-  return `${m}:${(sec - m * 60).toFixed(2).padStart(5, '0').replace('.', DECIMAL)}`;
-}
+const fmtSeconds2 = (sec) => fmtClock(sec, 2);
 
 const two = (n) => String(n).padStart(2, '0');
 const fmtTime = (d) => `${two(d.getHours())}:${two(d.getMinutes())}`;
@@ -69,7 +72,8 @@ function fmtDay(ms) {
 
 const fmtWhen = (ms) => `${fmtDay(ms)} ${fmtTime(new Date(ms))}`;
 
-// "Hi Mom! · 2.1% of players", the achievement an automatic clip was saved for.
+// "Achievement: Hi Mom! · 2.1% of players", the one an automatic clip was saved for or a
+// session's marker was put for.
 function achievementText(a) {
   const share = a.percent != null ? ` · ${t('{percent}% of players', { percent: fmtNum(a.percent, 1) })}` : '';
   const more = a.others?.length ? ` · ${tp(a.others.length, '+{n} more', '+{n} more')}` : '';
@@ -84,12 +88,17 @@ function fmtSize(bytes) {
   return mb >= 10 ? `${fmtNum(mb)} MB` : `${fmtNum(mb, 1)} MB`;
 }
 
-// The card's second line; the day is left out under a day heading.
+// A clip or a session: what plays and can be trimmed.
+const isVideo = (item) => item.kind !== 'screenshot';
+
+// The card's second line; the day is left out under a day heading. A session's says
+// how many markers it has.
 function describe(item, withDay) {
   const when = withDay ? fmtWhen(item.createdMs) : fmtTime(new Date(item.createdMs));
-  if (item.kind === 'clip') {
+  if (isVideo(item)) {
     const fps = item.fps ? Math.round(item.fps) : '';
-    return `${when} · ${item.height}p${fps} · ${fmtSize(item.size)}`;
+    const markers = item.kind === 'session' ? ` · ${item.markers.length ? tp(item.markers.length, '{n} marker', '{n} markers') : t('no markers')}` : '';
+    return `${when} · ${item.height}p${fps} · ${fmtSize(item.size)}${markers}`;
   }
   return `${when} · ${item.width}x${item.height} · ${fmtSize(item.size)}`;
 }
@@ -101,7 +110,7 @@ const initial = (name) => (name.match(/[\p{L}\p{N}]/u)?.[0] ?? '?').toUpperCase(
 const gameKey = (item) => gameOf(item).toLowerCase().replace(/[^\p{L}\p{N}]/gu, '') || gameOf(item);
 
 function matches(item, filter) {
-  if (filter.type === 'clip' || filter.type === 'screenshot') return item.kind === filter.type;
+  if (['clip', 'session', 'screenshot'].includes(filter.type)) return item.kind === filter.type;
   if (filter.type === 'kept') return item.kept;
   if (filter.type === 'achievement') return item.achievement != null;
   if (filter.type === 'game') return gameKey(item) === filter.key;
@@ -147,7 +156,7 @@ function svgIcon(paths, size = 16) {
 }
 
 function renderSide() {
-  const counts = { all: library.items.length, clip: 0, screenshot: 0, kept: 0, achievement: 0, deleted: library.deleted.length };
+  const counts = { all: library.items.length, clip: 0, session: 0, screenshot: 0, kept: 0, achievement: 0, deleted: library.deleted.length };
   for (const item of library.items) {
     counts[item.kind] += 1;
     if (item.kept) counts.kept += 1;
@@ -236,7 +245,7 @@ function startPreview(card, item) {
     video.addEventListener('ended', play);
     video.addEventListener('playing', () => video.classList.add('shown'), { once: true });
     video.src = mediaSrc(item);
-    card.querySelector('.thumb').append(video);
+    card.querySelector('.thumb-frame').append(video);
     card.classList.add('previewing');
   }, PREVIEW_DELAY);
 }
@@ -322,13 +331,37 @@ new ResizeObserver(([entry]) => {
 // A web font that ends loading changes the names' widths.
 document.fonts.addEventListener('loadingdone', () => fitCardTags());
 
+// The strip at the foot of a session's thumbnail: the whole session from left to
+// right, with a tick where each marker is, blue for an achievement's (spec
+// library.sessions).
+function markerStrip(item) {
+  const strip = document.createElement('span');
+  strip.className = 'marker-strip';
+  for (const { atMs, achievement } of item.markers) {
+    const tick = document.createElement('i');
+    tick.classList.toggle('achievement', achievement != null);
+    tick.style.left = `${Math.min(100, (atMs / Math.max(1, item.durationMs)) * 100)}%`;
+    strip.append(tick);
+  }
+  return strip;
+}
+
 function card(item, withDay) {
   const button = document.createElement('button');
   button.className = 'item';
+  button.classList.toggle('shot', item.kind === 'screenshot');
   button.dataset.path = item.path;
   const thumb = document.createElement('div');
   thumb.className = 'thumb';
-  if (item.thumbnail) thumb.style.backgroundImage = `url("${convertFileSrc(item.thumbnail)}")`;
+  // The picture, and the preview over it, grow a little under the pointer, inside a frame
+  // that does not.
+  const frame = document.createElement('span');
+  frame.className = 'thumb-frame';
+  const picture = document.createElement('span');
+  picture.className = 'thumb-picture';
+  if (item.thumbnail) picture.style.backgroundImage = `url("${convertFileSrc(item.thumbnail)}")`;
+  frame.append(picture);
+  thumb.append(frame);
   const box = document.createElement('span');
   box.className = 'select-box';
   box.setAttribute('aria-hidden', 'true');
@@ -341,6 +374,12 @@ function card(item, withDay) {
   thumb.append(box);
   const marks = document.createElement('span');
   marks.className = 'marks';
+  if (item.kind === 'session') {
+    const session = document.createElement('span');
+    session.className = 'session-mark';
+    session.textContent = t('Session');
+    marks.append(session);
+  }
   if (item.kept) {
     const kept = document.createElement('span');
     kept.className = 'kept';
@@ -358,7 +397,7 @@ function card(item, withDay) {
   }
   if (marks.childElementCount) thumb.append(marks);
   // The bottom of the thumbnail: on the left the tags, over the days left in
-  // Recently deleted; on the right a clip's length, which the tags stop before.
+  // Recently deleted; on the right a video's length, which the tags stop before.
   const foot = document.createElement('span');
   foot.className = 'thumb-foot';
   const left = document.createElement('span');
@@ -371,7 +410,7 @@ function card(item, withDay) {
     left.append(days);
   }
   if (left.childElementCount) foot.append(left);
-  if (item.kind === 'clip') {
+  if (isVideo(item)) {
     const play = document.createElement('span');
     play.className = 'play';
     const icon = svgIcon('<path d="M8 5l12 7-12 7z" fill="currentColor" stroke="none"/>', 14);
@@ -383,6 +422,10 @@ function card(item, withDay) {
     foot.append(badge);
   }
   if (foot.childElementCount) thumb.append(foot);
+  if (item.kind === 'session') {
+    thumb.classList.add('has-strip');
+    thumb.append(markerStrip(item));
+  }
   const name = document.createElement('span');
   name.className = 'name';
   name.textContent = gameOf(item);
@@ -401,7 +444,7 @@ function card(item, withDay) {
     e.preventDefault();
     toggleSelect(item.path);
   });
-  if (item.kind === 'clip') {
+  if (isVideo(item)) {
     const leave = () => { if (preview.card === button) stopPreview(); };
     button.addEventListener('pointerenter', () => startPreview(button, item));
     button.addEventListener('pointerleave', leave);
@@ -417,9 +460,10 @@ function emptyText() {
   const shotKey = $('kbd-screenshot').textContent || 'Shift+F8';
   return {
     screenshot: t('No screenshots yet. Press {key} in a game.', { key: shotKey }),
+    session: t('No sessions yet. With Settings, Recording on Whole session, each game you play is recorded from start to end and appears here when it closes.'),
     kept: t('Nothing kept yet. Keep a clip in the viewer and the storage limit never removes it.'),
     achievement: t('No achievement clips yet. With Settings, Auto-clip on, Laurel saves a clip when you unlock a rare Steam achievement.'),
-    deleted: tp(deletedDays(), 'Nothing here. Deleted clips and screenshots wait here for {n} day before they go for good.', 'Nothing here. Deleted clips and screenshots wait here for {n} days before they go for good.'),
+    deleted: tp(deletedDays(), 'Nothing here. Deleted items wait here for {n} day before they go for good.', 'Nothing here. Deleted items wait here for {n} days before they go for good.'),
   }[library.filter.type] ?? t('No clips yet. Press {key} in a game to save the last seconds.', { key: clipKey });
 }
 
@@ -430,7 +474,18 @@ function filterTitle(filter) {
   return typeTitle(filter.type);
 }
 
+// The card under the pointer is a new one after each render: it looks as the one before
+// did, instead of growing again. The page finds the pointer over it only some frames later.
+let redrawn = 0;
+function showRedrawn() {
+  const groups = $('library-groups');
+  groups.classList.add('redrawn');
+  clearTimeout(redrawn);
+  redrawn = setTimeout(() => groups.classList.remove('redrawn'), 120);
+}
+
 function renderLibrary() {
+  const before = cardsBefore();
   stopPreview();
   renderSide();
   const items = visible();
@@ -475,8 +530,10 @@ function renderLibrary() {
     section.append(grid);
     return section;
   }));
+  showRedrawn();
   fitCardTags();
   showSelection();
+  moveCards(before);
 }
 
 async function loadLibrary() {
@@ -491,12 +548,17 @@ async function loadLibrary() {
 }
 
 function setFilter(filter) {
+  const another = JSON.stringify(filter) !== JSON.stringify(library.filter);
+  const inLibrary = !$('view-library').hidden;
+  const inViewer = !$('view-viewer').hidden;
   library.filter = filter;
   library.selected.clear();
   library.confirm = null;
   closeViewer(false);
-  renderLibrary();
+  if (inLibrary) slideActive(() => document.querySelector('#view-library .side-item.active'), renderLibrary);
+  else renderLibrary();
   $('library-groups').closest('.pane').scrollTop = 0;
+  if (another && !inViewer) enterContent($('library-title'), $('library-groups'), $('library-empty'));
 }
 
 // A custom tag deleted in Settings › Tags: a library filtered by it goes back to
@@ -527,6 +589,9 @@ function showBar() {
   // The bar's tag picker closes when the selection it serves changes.
   if (tagPicker.target === barTags && !barPickerServes(barTags.paths)) closeTagPicker(false);
   $('selection-bar').hidden = !confirm && n === 0;
+  // It leaves with what it said.
+  if ($('selection-bar').hidden) return;
+  $('selection-bar').classList.remove('at-once');
   $('selection-bar').classList.toggle('danger', Boolean(confirm));
   $('selection-main').hidden = Boolean(confirm);
   $('selection-confirm').hidden = !confirm;
@@ -602,6 +667,7 @@ $('sel-keep').onclick = async () => {
   const chosen = selectedItems();
   const kept = !chosen.every((i) => i.kept);
   await invoke('library_keep', { paths: chosen.map((i) => i.path), kept });
+  if (kept) glow($('sel-keep'), 'accent');
   await loadLibrary();
   renderLibrary();
 };
@@ -610,7 +676,7 @@ $('sel-delete').onclick = () => askDeleteSelection();
 $('sel-restore').onclick = () => restoreItems([...library.selected]);
 $('sel-purge').onclick = () => askDeleteSelection();
 $('library-empty-trash').onclick = () => askConfirm(
-  `${tp(library.deleted.length, 'Delete the {n} item in Recently deleted for good?', 'Delete the {n} items in Recently deleted for good?')} ${goneNote()}`,
+  `${tp(library.deleted.length, 'Delete the {n} item in Recently deleted for good?', 'Delete the {n} items in Recently deleted for good?')} ${goneNoteOf(library.deleted)}`,
   t('Empty'),
   () => purgeItems(null),
 );
@@ -619,7 +685,8 @@ function askDeleteSelection() {
   const paths = [...library.selected];
   if (!paths.length) return;
   if (inTrash()) {
-    askConfirm(`${tp(paths.length, 'Delete {n} item for good?', 'Delete {n} items for good?')} ${goneNote()}`, t('Delete now'), () => purgeItems(paths));
+    const items = library.deleted.filter((item) => library.selected.has(item.path));
+    askConfirm(`${tp(paths.length, 'Delete {n} item for good?', 'Delete {n} items for good?')} ${goneNoteOf(items)}`, t('Delete now'), () => purgeItems(paths));
   } else {
     askConfirm(`${tp(paths.length, 'Delete {n} item?', 'Delete {n} items?')} ${waitNote()}`, t('Delete'), () => deleteItems(paths));
   }
@@ -712,7 +779,12 @@ for (const button of document.querySelectorAll('#view-library .side-item[data-fi
   button.onclick = () => setFilter({ type: button.dataset.filter });
 }
 $('library-sort').onchange = () => { library.sort = $('library-sort').value; renderLibrary(); };
-$('library-search').oninput = () => { library.query = $('library-search').value; renderLibrary(); };
+$('library-search').oninput = () => {
+  library.query = $('library-search').value;
+  // Typing moves nothing: a selection that it empties takes its bar away at once.
+  $('selection-bar').classList.add('at-once');
+  renderLibrary();
+};
 $('library-refresh').onclick = async () => {
   await invoke('library_rescan');
   await loadLibrary();
@@ -720,18 +792,25 @@ $('library-refresh').onclick = async () => {
 };
 $('storage-open').onclick = () => window.openSettings?.('storage');
 
-// Storage used, under the side panel: against the size limit when there is one,
-// else against the drive's room.
-window.showStorageBar = (storage, limitGb) => {
-  const GiB = 1024 ** 3;
-  const used = storage.usedBytes;
-  const total = limitGb ? limitGb * GiB : (storage.freeBytes != null ? used + storage.freeBytes : 0);
-  const share = total ? Math.min(100, (100 * used) / total) : 0;
-  $('storage-bar').style.width = `${share}%`;
-  $('storage-bar').classList.toggle('full', share >= 95 || storage.pausedForDisk);
-  const parts = [limitGb ? t('{used} of {limit} GB', { used: fmtSize(used), limit: fmtNum(limitGb) }) : t('{used} used', { used: fmtSize(used) })];
-  if (storage.freeBytes != null) parts.push(t('{free} free', { free: fmtSize(storage.freeBytes) }));
-  $('storage-text').textContent = parts.join(' · ');
+// Storage used, under the side panel: the clips and screenshots and, once there are
+// sessions, these in a bar of their own. Each against its size limit when it has one (0
+// for none), else against the drive's room.
+window.showStorageBar = (storage, limitGb, sessionLimitGb) => {
+  const free = storage.freeBytes != null ? [t('{free} free', { free: fmtSize(storage.freeBytes) })] : [];
+  const fillBar = (bar, used, limit) => {
+    const total = limit ? limit * 1024 ** 3 : (storage.freeBytes != null ? used + storage.freeBytes : 0);
+    const share = total ? Math.min(100, (100 * used) / total) : 0;
+    bar.style.width = `${share}%`;
+    bar.classList.toggle('full', share >= 95 || storage.pausedForDisk);
+    return limit ? t('{used} of {limit} GB', { used: fmtSize(used), limit: fmtNum(limit) }) : t('{used} used', { used: fmtSize(used) });
+  };
+  const clips = fillBar($('storage-bar'), storage.clipsBytes, limitGb);
+  const sessions = fillBar($('storage-sessions-bar'), storage.sessionsBytes, sessionLimitGb);
+  const both = storage.sessionsBytes > 0;
+  $('storage-sessions').hidden = !both;
+  $('storage-text').textContent = both ? t('Clips: {usage}', { usage: clips }) : [clips, ...free].join(' · ');
+  $('storage-sessions-text').textContent = t('Sessions: {usage}', { usage: sessions });
+  $('storage-free').textContent = free.join('');
 };
 
 // Viewer
@@ -750,14 +829,14 @@ function showDetails(item) {
   $('viewer-game-count').textContent = t('All {n}', { n: same });
   const d = new Date(item.createdMs);
   $('fact-recorded').textContent = `${fmtDay(item.createdMs)} ${fmtTime(d)}:${two(d.getSeconds())}`;
-  const clip = item.kind === 'clip';
+  const video = isVideo(item);
   for (const id of ['fact-length', 'fact-audio']) {
-    $(id).hidden = !clip;
-    $(`${id}-label`).hidden = !clip;
+    $(id).hidden = !video;
+    $(`${id}-label`).hidden = !video;
   }
-  $('fact-video-label').textContent = clip ? t('Video') : t('Image');
-  $('fact-video').textContent = clip ? `${item.width}×${item.height} · ${Math.round(item.fps ?? 0)} fps` : `${item.width}×${item.height}`;
-  if (clip) {
+  $('fact-video-label').textContent = video ? t('Video') : t('Image');
+  $('fact-video').textContent = video ? `${item.width}×${item.height} · ${Math.round(item.fps ?? 0)} fps` : `${item.width}×${item.height}`;
+  if (video) {
     $('fact-length').textContent = fmtSeconds2((item.durationMs ?? 0) / 1000);
     $('fact-audio').textContent = trackText(item.audioTracks);
   }
@@ -771,9 +850,10 @@ function showDetails(item) {
     $('fact-achievement').title = a.description ?? '';
   }
   $('viewer-path').textContent = item.path;
-  $('viewer-open-label').textContent = clip ? t('Open in player') : t('Open in image viewer');
+  $('viewer-open-label').textContent = video ? t('Open in player') : t('Open in image viewer');
   showKept(item.kept);
   showTags(item);
+  showMarkers(item);
   // An item in Recently deleted: Restore and Delete now instead of Keep and Delete.
   const gone = item.deletedMs != null;
   $('viewer-keep').hidden = gone;
@@ -856,7 +936,10 @@ $('player-full').onclick = toggleFull;
 
 $('player-seek').addEventListener('pointerdown', () => { player.seeking = true; });
 $('player-seek').addEventListener('pointerup', () => { player.seeking = false; });
-$('player-seek').oninput = () => seek(Number($('player-seek').value));
+$('player-seek').oninput = () => {
+  if (inSession()) trim.loop = false; // as its bars: back to all of it
+  seek(Number($('player-seek').value));
+};
 
 // Player diagnostics (A30: a friend's clips looked slow motion after he moved the
 // window to his 60 Hz second monitor). Each stretch of playback of 2 s or more
@@ -924,38 +1007,44 @@ document.addEventListener('visibilitychange', () => {
 });
 
 function openViewer(item) {
+  const picture = liftFromCard(item);
   stopPreview();
   releaseMedia();
   library.current = item;
   showView('viewer');
   $('viewer-title').textContent = gameOf(item);
-  $('viewer-when').textContent = fmtWhen(item.createdMs);
+  $('viewer-when').textContent = item.kind === 'session' ? `${fmtWhen(item.createdMs)} · ${t('session')}` : fmtWhen(item.createdMs);
   $('viewer-status').textContent = '';
   cancelDelete();
   closeTagPicker(false);
-  const media = item.kind === 'clip' ? document.createElement('video') : document.createElement('img');
+  const video = isVideo(item);
+  const media = video ? document.createElement('video') : document.createElement('img');
   media.src = mediaSrc(item);
-  if (item.kind === 'clip') {
+  if (video) {
     media.preload = 'auto';
-    media.addEventListener('click', () => playSelection());
+    media.addEventListener('click', playPause);
     media.addEventListener('dblclick', toggleFull);
   } else {
     media.alt = t('Screenshot of {game}', { game: gameOf(item) });
   }
   $('viewer-media').replaceChildren(media);
   // A deleted clip plays but is not trimmed.
-  $('trim').hidden = item.kind !== 'clip' || item.deletedMs != null;
-  $('player-bar').hidden = item.kind !== 'clip';
+  $('trim').hidden = !video || item.deletedMs != null;
+  $('player-bar').hidden = !video;
+  layOutViewer(item);
   document.querySelector('.stage').classList.add('paused');
   showDetails(item);
   showPosition();
-  if (item.kind === 'clip') openTrim(item, media);
+  if (video) openTrim(item, media);
+  growIntoPlayer(item, picture);
 }
 
 // Stops playback and lets go of the file (needed before it is deleted).
 function releaseMedia() {
+  endFlight();
   stretchEnd('viewer closed or another item opened');
   trim.video = null;
+  dropStills();
   const media = $('viewer-media').firstElementChild;
   if (media instanceof HTMLVideoElement) {
     media.pause();
@@ -965,20 +1054,27 @@ function releaseMedia() {
   $('viewer-media').replaceChildren();
 }
 
-function closeViewer(render = true) {
-  if ($('view-viewer').hidden) return;
-  const path = library.current?.path;
+// Lets go of the open item; another view then takes the viewer's place.
+function leaveViewer() {
   setFull(false);
   closeTagPicker(false);
   releaseMedia();
   library.current = null;
+}
+
+function closeViewer(render = true) {
+  if ($('view-viewer').hidden) return;
+  const item = library.current;
+  const path = render ? cardToGoBackTo(item, visible()) : null;
+  const picture = path && liftFromPlayer(item);
+  leaveViewer();
   showView('library');
-  if (render) {
-    renderLibrary();
-    const opened = [...document.querySelectorAll('#library-groups .item')].find((c) => c.dataset.path === path);
-    opened?.focus({ preventScroll: true });
-    opened?.scrollIntoView({ block: 'nearest' });
-  }
+  if (!render) return;
+  renderLibrary();
+  const card = path && cardOf(path);
+  card?.focus({ preventScroll: true });
+  card?.scrollIntoView({ block: 'nearest' });
+  shrinkOntoCard(item, picture, card);
 }
 
 function step(delta) {
@@ -1007,6 +1103,7 @@ $('viewer-keep').onclick = async () => {
     if (result.failed.length) throw result.failed[0];
     library.current = result.items[0];
     showKept(library.current.kept);
+    if (library.current.kept) glow($('viewer-keep'), 'accent');
     $('viewer-status').textContent = library.current.kept ? t('Kept: the storage limit will not remove it.') : '';
   } catch (e) {
     $('viewer-status').textContent = `${e}`;
@@ -1139,7 +1236,7 @@ function showTagOptions() {
 // Opens the picker on `target`, in `box`, under the `button` that opened it.
 function showPicker(target, button, box) {
   Object.assign(tagPicker, { target, button, box });
-  box.append($('tag-picker'));
+  if ($('tag-picker').parentElement !== box) box.append($('tag-picker'));
   $('tag-picker').hidden = false;
   button.setAttribute('aria-expanded', 'true');
   $('tag-search').value = '';
@@ -1151,7 +1248,9 @@ function showPicker(target, button, box) {
 function openTagPicker() {
   const item = library.current;
   if (!item || item.deletedMs != null) return;
+  goToDetailsTab('details');
   showPicker(viewerTags, $('viewer-tag-add'), $('viewer-tags'));
+  reveal($('tag-picker'));
 }
 
 // Whether the selection bar's picker serves `paths`: the items selected in the
@@ -1169,7 +1268,7 @@ async function openBarTagPicker() {
   let states;
   try {
     // After the changes still queued, from a picker closed right after a click.
-    await tagChanges;
+    await itemChanges;
     states = await invoke('library_tag_states', { paths });
   } catch (e) {
     toast(t('Tags unavailable: {error}', { error: e }));
@@ -1194,25 +1293,25 @@ const showTagError = (e) => {
   $('tag-error').hidden = false;
 };
 
-// One change at a time, in the order of the clicks: each reads the tags the one
-// before left, so two quick clicks on a tag put it on and take it off again.
-// `tagWrites` counts the changes that are waiting or done, so that an item read
-// meanwhile does not bring back the tags of before (see library-changed).
-let tagChanges = Promise.resolve();
-const tagWrites = { waiting: 0, done: 0 };
-// Queues `change`, an async tag change; a failure goes to `failed`.
-function queueTagChange(change, failed) {
-  tagWrites.waiting += 1;
-  tagChanges = tagChanges.then(change).catch(failed).finally(() => {
-    tagWrites.waiting -= 1;
-    tagWrites.done += 1;
+// One change to the items' tags and markers at a time, in the order of the clicks: each
+// reads the tags the one before left, so two quick clicks on a tag put it on and take it
+// off again. `itemWrites` counts the changes that are waiting or done, so that an item
+// read meanwhile does not bring back the tags and markers of before (see library-changed).
+let itemChanges = Promise.resolve();
+const itemWrites = { waiting: 0, done: 0 };
+// Queues `change`, an async change to an item; a failure goes to `failed`.
+function queueItemChange(change, failed) {
+  itemWrites.waiting += 1;
+  itemChanges = itemChanges.then(change).catch(failed).finally(() => {
+    itemWrites.waiting -= 1;
+    itemWrites.done += 1;
   });
 }
 // Queues `write(item)`, which gives the open item's tag change as library_tag
 // does, and shows the item it leaves.
 function writeTags(write, failed) {
   const path = library.current?.path;
-  queueTagChange(async () => {
+  queueItemChange(async () => {
     const item = library.current;
     if (!item || item.path !== path || item.deletedMs != null) return;
     const result = await write(item);
@@ -1233,7 +1332,7 @@ const takeOffTag = (id) => changeTag(id, () => false);
 // picker shows them while it serves those items.
 function writeBarTags(write, failed) {
   const paths = barTags.paths;
-  queueTagChange(async () => {
+  queueItemChange(async () => {
     const result = await write(paths);
     if (tagPicker.target === barTags && barTags.paths === paths) {
       barTags.states = result.states;
@@ -1317,21 +1416,28 @@ document.addEventListener('pointerdown', (e) => {
 
 // Delete: to Recently deleted (or, from there, for good), after a confirmation;
 // the viewer moves on to the next item.
+const DELETE_QUESTION = {
+  clip: { away: t('Delete this clip?'), gone: t('Delete this clip for good?') },
+  session: { away: t('Delete this session?'), gone: t('Delete this session for good?') },
+  screenshot: { away: t('Delete this screenshot?'), gone: t('Delete this screenshot for good?') },
+};
 function askDelete() {
   const item = library.current;
   if (!item) return;
-  const clip = item.kind === 'clip';
+  const ask = DELETE_QUESTION[item.kind];
+  goToDetailsTab('details');
   if (item.deletedMs != null) {
-    $('delete-question').textContent = `${clip ? t('Delete this clip for good?') : t('Delete this screenshot for good?')} ${goneNote()}`;
+    $('delete-question').textContent = `${ask.gone} ${goneNoteOf([item])}`;
     $('delete-yes').textContent = t('Delete now');
   } else {
-    const question = `${clip ? t('Delete this clip?') : t('Delete this screenshot?')} ${waitNote()}`;
+    const question = `${ask.away} ${waitNote()}`;
     $('delete-question').textContent = item.kept ? `${question} ${t('It is marked Keep.')}` : question;
     $('delete-yes').textContent = t('Delete');
   }
   $('delete-confirm').hidden = false;
   $('viewer-delete').hidden = true;
   $('delete-yes').focus();
+  reveal($('delete-confirm'));
 }
 
 function cancelDelete() {
@@ -1347,6 +1453,7 @@ async function leaveCurrent(action) {
   const index = list.findIndex((i) => i.path === item.path);
   const next = list[index + 1] ?? list[index - 1] ?? null;
   releaseMedia();
+  await stillsLetGo();
   if (!(await action(item))) {
     openViewer(item);
     return;
@@ -1374,26 +1481,27 @@ $('delete-yes').onclick = confirmDelete;
 // Start and end snap to the clip's frames: the start is the time of the first frame
 // kept, the end the end of the last one, so the copy holds exactly the frames the
 // preview showed at both marks.
+//
+// A session (spec library.sessions) has the same timeline over a few minutes of it, its
+// `view`, which session.js moves; a clip's is all of it. A session also opens with nothing
+// `chosen`, and plays whole unless the selection was asked for (`loop`); a clip always has
+// a selection, and repeats it. `runs` are the video's frames, as frameAt reads them.
 
-const MIN_TRIM = 0.5;
-const trim = { video: null, total: 0, start: 0, end: 0, keyframes: [], frames: [], frame: 1 / 60, token: 0 };
-
-// The frame shown at time t: the last frame that starts at or before it.
-function frameAt(t) {
-  const f = trim.frames;
-  if (!f.length) return { start: t, end: t };
-  let lo = 0;
-  let hi = f.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (f[mid] <= t + 0.0005) lo = mid;
-    else hi = mid - 1;
-  }
-  return { start: f[lo], end: lo + 1 < f.length ? f[lo + 1] : Math.min(trim.total, f[lo] + trim.frame) };
-}
+const trim = {
+  video: null, total: 0, start: 0, end: 0, keyframes: [], runs: [], frame: 1 / 60, token: 0,
+  view: { start: 0, len: 0 }, chosen: true, loop: true, now: 0,
+};
+const inSession = () => library.current?.kind === 'session';
 
 const trimMode = () => document.querySelector('input[name="trim-mode"]:checked').value;
-const pct = (t) => `${(100 * t / (trim.total || 1)).toFixed(3)}%`;
+// Where a moment is on the timeline; one out of view is at the end it is past.
+const pct = (at) => `${clamp((100 * (at - trim.view.start)) / (trim.view.len || 1), 0, 100).toFixed(3)}%`;
+const inView = (from, to = from) => inViewOf(trim.view, from) && inViewOf(trim.view, to);
+
+function setTotal(total) {
+  trim.total = total;
+  trim.view = inSession() ? fitView(trim.view.start, trim.view.len, total) : { start: 0, len: total };
+}
 
 // The keyframe the fast trim really starts at.
 function fastStart() {
@@ -1406,59 +1514,84 @@ function fastStart() {
 }
 
 function showTrim() {
-  const { start, end } = trim;
+  const { start, end, chosen } = trim;
+  for (const id of ['timeline-shade-left', 'timeline-shade-right', 'timeline-selection']) $(id).hidden = !chosen;
   $('timeline-shade-left').style.width = pct(start);
   $('timeline-shade-right').style.left = pct(end);
   $('timeline-selection').style.left = pct(start);
-  $('timeline-selection').style.width = pct(end - start);
+  $('timeline-selection').style.width = `${parseFloat(pct(end)) - parseFloat(pct(start))}%`;
   $('handle-start').style.left = pct(start);
   $('handle-end').style.left = pct(end);
   for (const [id, value] of [['handle-start', start], ['handle-end', end]]) {
     const handle = $(id);
+    handle.hidden = !chosen;
+    // An edge snaps to its frame, which can be just past the view it was dragged to. One
+    // further away keeps the keyboard's focus, which brings it back (stepEdge).
+    handle.classList.toggle('away', !inViewOf(trim.view, value, trim.frame));
     handle.setAttribute('aria-valuemin', '0');
     handle.setAttribute('aria-valuemax', trim.total.toFixed(1));
     handle.setAttribute('aria-valuenow', value.toFixed(1));
     handle.setAttribute('aria-valuetext', fmtSeconds(value));
   }
-  $('trim-summary').textContent = `${fmtSeconds2(start)} → ${fmtSeconds2(end)} · ${fmtNum(end - start, 2)} s`;
   const exact = trimMode() === 'exact';
   const keyframe = fastStart();
   const earlier = start - keyframe;
-  $('timeline-keyframe').hidden = exact || trim.keyframes.length === 0 || earlier < 0.05;
+  const early = !exact && trim.keyframes.length > 0 && earlier >= 0.05;
+  $('timeline-keyframe').hidden = !chosen || !early || !inView(keyframe);
   $('timeline-keyframe').style.left = pct(keyframe);
+  $('trim-save').disabled = !chosen || end - start < MIN_TRIM || (start <= 0.05 && end >= trim.total - 0.05);
+  $('trim-replace').disabled = $('trim-save').disabled;
+  if (inSession()) {
+    showSession({ exact, early, earlier });
+    return;
+  }
+  $('trim-summary').textContent = `${fmtSeconds2(start)} → ${fmtSeconds2(end)} · ${fmtNum(end - start, 2)} s`;
   if (exact) {
     $('trim-mode-hint').textContent = t('Exact: starts exactly at the start; the video is re-encoded, so it takes longer.');
-  } else if (trim.keyframes.length && earlier >= 0.05) {
+  } else if (early) {
     $('trim-mode-hint').textContent = t('Fast, no re-encoding: the copy starts at the keyframe at {at} (yellow line), {secs} s before the start.', { at: fmtSeconds(keyframe), secs: fmtNum(earlier, 1) });
   } else {
     $('trim-mode-hint').textContent = t('Fast, no re-encoding: the copy is saved in about a second.');
   }
-  $('trim-save').disabled = end - start < MIN_TRIM || (start <= 0.05 && end >= trim.total - 0.05);
-  $('trim-replace').disabled = $('trim-save').disabled;
 }
 
 // Sets the selection from a start moment and an end moment: the start snaps to
 // the frame shown there, the end to the end of the frame shown there.
 function setTrim(start, end) {
-  trim.start = frameAt(Math.max(0, Math.min(start, trim.total - MIN_TRIM))).start;
-  trim.end = frameAt(Math.min(trim.total, Math.max(end, trim.start + MIN_TRIM)) - 0.0005).end;
-  if (end >= trim.total - 0.0005) trim.end = trim.total;
+  const from = Math.max(0, Math.min(start, trim.total - MIN_TRIM));
+  trim.chosen = true;
+  Object.assign(trim, onFrames(trim.runs, from, Math.min(trim.total, Math.max(end, from + MIN_TRIM)), trim.total));
   showTrim();
+}
+
+// Moves the start or the end of the selection, and shows its frame.
+function moveEdge(edge, at) {
+  if (edge === 'start') setTrim(Math.min(at, trim.end - MIN_TRIM), trim.end);
+  else setTrim(trim.start, Math.max(at, trim.start + MIN_TRIM));
+  seek(edge === 'start' ? trim.start : trim.end - trim.frame);
 }
 
 async function openTrim(item, video) {
   const token = ++trim.token;
+  const session = item.kind === 'session';
   trim.video = video;
   applyVolume();
-  trim.total = item.durationMs / 1000;
   trim.keyframes = [];
-  trim.frames = [];
+  trim.runs = [];
+  trim.now = 0;
+  trim.loop = !session;
   $('timeline-strip').replaceChildren();
-  setTrim(0, trim.total);
+  if (session) {
+    openSession(item);
+  } else {
+    setTotal(item.durationMs / 1000);
+    setTrim(0, trim.total);
+  }
   video.addEventListener('loadedmetadata', () => {
     if (trim.video === video && Number.isFinite(video.duration)) {
-      trim.total = video.duration;
-      setTrim(trim.start, Math.min(trim.end, trim.total) || trim.total);
+      setTotal(video.duration);
+      if (trim.chosen) setTrim(trim.start, Math.min(trim.end, trim.total) || trim.total);
+      else showTrim();
     }
   });
   video.addEventListener('playing', () => stretchStart(video));
@@ -1467,12 +1600,13 @@ async function openTrim(item, video) {
   });
   requestAnimationFrame(() => followPlayhead(video));
   try {
-    const info = await invoke('library_trim_info', { path: item.path });
+    const info = await invoke('library_trim_info', { path: item.path, pictures: !session });
     if (token !== trim.token) return;
     trim.keyframes = info.keyframes;
-    trim.frames = info.frameTimes ?? [];
-    if (trim.frames.length > 1) trim.frame = trim.frames[1] - trim.frames[0];
-    setTrim(trim.start, trim.end);
+    trim.runs = info.frameRuns;
+    if (trim.runs[0]?.step) trim.frame = trim.runs[0].step;
+    if (trim.chosen) setTrim(trim.start, trim.end);
+    if (session) return;
     $('timeline-strip').replaceChildren(...info.frames.map((path) => {
       const img = document.createElement('img');
       img.src = convertFileSrc(path);
@@ -1485,15 +1619,19 @@ async function openTrim(item, video) {
   }
 }
 
-// Keeps the playhead on the video and the playback inside the selection.
+// Keeps the playhead on the video and the playback inside the selection, or the timeline
+// on what a session plays.
 function followPlayhead(video) {
   if (trim.video !== video) return;
-  if (!video.paused && (video.currentTime >= trim.end || video.currentTime < trim.start - 0.25)) video.currentTime = trim.start;
+  if (!video.paused && trim.loop && (video.currentTime >= trim.end || video.currentTime < trim.start - 0.25)) video.currentTime = trim.start;
   stretchFrame(video);
   const now = Math.min(video.currentTime, trim.total);
+  if (inSession()) followSession(now, video.paused);
+  trim.now = now;
+  $('timeline-playhead').hidden = !inView(now);
   $('timeline-playhead').style.left = pct(now);
   $('trim-play').firstChild.textContent = `${video.paused ? t('Play the selection') : t('Pause')} `;
-  $('player-time').textContent = `${fmtSeconds(now)} / ${fmtSeconds(trim.total)}`;
+  $('player-time').textContent = inSession() ? `${fmtDuration(now * 1000)} / ${fmtDuration(trim.total * 1000)}` : `${fmtSeconds(now)} / ${fmtSeconds(trim.total)}`;
   $('player-play-icon').setAttribute('d', video.paused ? 'M7 5l12 7-12 7z' : 'M7 5h4v14H7zM13 5h4v14h-4z');
   $('player-play').setAttribute('aria-label', video.paused ? t('Play') : t('Pause'));
   document.querySelector('.stage').classList.toggle('paused', video.paused);
@@ -1511,68 +1649,76 @@ function seek(t) {
   if (trim.video) trim.video.currentTime = Math.max(0, Math.min(t + 0.001, trim.total));
 }
 
-function timeAt(clientX) {
-  const box = $('timeline').getBoundingClientRect();
-  return Math.max(0, Math.min(1, (clientX - box.left) / box.width)) * trim.total;
+// The moment at a point of the screen, on a bar that shows `view`.
+function timeAt(clientX, bar = $('timeline'), view = trim.view) {
+  const box = bar.getBoundingClientRect();
+  return view.start + clamp((clientX - box.left) / box.width, 0, 1) * view.len;
 }
 
-// Dragging a handle moves that edge and shows its frame; a click elsewhere seeks.
+// Follows the pointer from a press on `el` until it is let go: `move` on each step, then
+// `end`.
+function dragFrom(e, el, move, end) {
+  el.setPointerCapture(e.pointerId);
+  const up = () => {
+    el.removeEventListener('pointermove', move);
+    el.removeEventListener('pointerup', up);
+    el.removeEventListener('pointercancel', up);
+    end?.();
+  };
+  el.addEventListener('pointermove', move);
+  el.addEventListener('pointerup', up);
+  el.addEventListener('pointercancel', up);
+}
+
+// Dragging a handle moves that edge and shows its frame; a click elsewhere seeks. In a
+// session, a handle held past an end of the timeline takes its view along.
 function dragHandle(handle, edge) {
   handle.addEventListener('pointerdown', (e) => {
     e.stopPropagation();
-    handle.setPointerCapture(e.pointerId);
     trim.video?.pause();
-    const move = (ev) => {
-      const t = timeAt(ev.clientX);
-      if (edge === 'start') setTrim(Math.min(t, trim.end - MIN_TRIM), trim.end);
-      else setTrim(trim.start, Math.max(t, trim.start + MIN_TRIM));
-      seek(edge === 'start' ? trim.start : trim.end - trim.frame);
-    };
-    const up = () => {
-      handle.removeEventListener('pointermove', move);
-      handle.removeEventListener('pointerup', up);
-    };
-    handle.addEventListener('pointermove', move);
-    handle.addEventListener('pointerup', up);
+    let x = e.clientX;
+    const slide = setInterval(() => {
+      if (slideView(x)) moveEdge(edge, timeAt(x));
+    }, 40);
+    dragFrom(e, handle, (ev) => {
+      x = ev.clientX;
+      moveEdge(edge, timeAt(x));
+    }, () => clearInterval(slide));
   });
   handle.addEventListener('keydown', (e) => {
-    const step = { ArrowLeft: -0.1, ArrowRight: 0.1 }[e.key];
-    if (!step) return;
+    const way = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!way) return;
     e.preventDefault();
-    const d = step * (e.shiftKey ? 10 : 1);
-    if (edge === 'start') setTrim(Math.min(trim.start + d, trim.end - MIN_TRIM), trim.end);
-    else setTrim(trim.start, Math.max(trim.end + d, trim.start + MIN_TRIM));
-    seek(edge === 'start' ? trim.start : trim.end - trim.frame);
+    if (inSession()) stepEdge(edge, way * stepSize(e));
+    else moveEdge(edge, trim[edge] + way * (e.shiftKey ? 1 : 0.1));
   });
 }
 dragHandle($('handle-start'), 'start');
 dragHandle($('handle-end'), 'end');
-// A click on the timeline moves the video there; dragging keeps moving it.
-$('timeline').addEventListener('pointerdown', (e) => {
+
+// A click on a bar moves the video there, and dragging keeps moving it; what was playing
+// goes on: a clip its selection, a session from there.
+function seekFrom(e, el, moment) {
   const video = trim.video;
   if (!video) return;
-  const timeline = $('timeline');
-  timeline.setPointerCapture(e.pointerId);
   const wasPlaying = !video.paused;
   video.pause();
-  seek(timeAt(e.clientX));
-  const move = (ev) => seek(timeAt(ev.clientX));
-  const up = () => {
-    timeline.removeEventListener('pointermove', move);
-    timeline.removeEventListener('pointerup', up);
-    timeline.removeEventListener('pointercancel', up);
-    if (wasPlaying) playSelection();
-  };
-  timeline.addEventListener('pointermove', move);
-  timeline.addEventListener('pointerup', up);
-  timeline.addEventListener('pointercancel', up);
-});
+  if (inSession()) trim.loop = false;
+  const go = (ev) => seek(moment(ev.clientX));
+  go(e);
+  dragFrom(e, el, go, () => {
+    if (wasPlaying && trim.video === video) playPause();
+  });
+}
+$('timeline').addEventListener('pointerdown', (e) => seekFrom(e, $('timeline'), (x) => timeAt(x)));
 
 function setStartHere() {
-  if (trim.video) setTrim(Math.min(trim.video.currentTime, trim.end - MIN_TRIM), trim.end);
+  if (inSession()) putEdgeHere('start');
+  else if (trim.video) setTrim(Math.min(trim.video.currentTime, trim.end - MIN_TRIM), trim.end);
 }
 function setEndHere() {
-  if (trim.video) setTrim(trim.start, Math.max(trim.video.currentTime, trim.start + MIN_TRIM));
+  if (inSession()) putEdgeHere('end');
+  else if (trim.video) setTrim(trim.start, Math.max(trim.video.currentTime, trim.start + MIN_TRIM));
 }
 function playSelection() {
   const video = trim.video;
@@ -1584,17 +1730,31 @@ function playSelection() {
   if (video.currentTime < trim.start || video.currentTime >= trim.end - 0.05) video.currentTime = trim.start;
   video.play();
 }
+// The player's own play and pause: a clip plays its selection, and a session goes on with
+// what it was playing, all of it or the selection.
+function playPause() {
+  const video = trim.video;
+  if (!inSession()) playSelection();
+  else if (video?.paused) video.play();
+  else video?.pause();
+}
 
 $('trim-set-start').onclick = setStartHere;
 $('trim-set-end').onclick = setEndHere;
 $('trim-play').onclick = playSelection;
-$('player-play').onclick = playSelection;
-for (const radio of document.querySelectorAll('input[name="trim-mode"]')) radio.onchange = showTrim;
+$('player-play').onclick = playPause;
+for (const radio of document.querySelectorAll('input[name="trim-mode"]')) {
+  radio.onchange = () => {
+    const before = document.querySelector('input[name="trim-mode"]:not(:checked)');
+    slideHighlight(radio.nextElementSibling, highlightBox(before.nextElementSibling));
+    showTrim();
+  };
+}
 
 // Viewer keys, in the capture phase so they work wherever the focus is: ← →
 // previous and next, Del delete, Esc out of full screen or back to the library, M
-// mute, F full screen, T the tag picker, and I, O and Space for the trim. Keys
-// in the open tag picker are its own.
+// mute, F full screen, T the tag picker, I, O and Space for the trim, and B a marker in a
+// session. Keys in the open tag picker are its own.
 document.addEventListener('keydown', (e) => {
   if ($('view-viewer').hidden || e.ctrlKey || e.altKey || e.metaKey) return;
   if (e.target.matches('input[type="text"], input[type="number"], input[type="search"], select')) return;
@@ -1605,6 +1765,7 @@ document.addEventListener('keydown', (e) => {
   const trimming = !$('trim').hidden;
   if (key === 'Escape') {
     if (!$('tag-picker').hidden) closeTagPicker();
+    else if (watched.menu != null) closePinMenu();
     else if (document.body.classList.contains('player-full')) setFull(false);
     else if (!$('delete-confirm').hidden) cancelDelete();
     else closeViewer();
@@ -1618,14 +1779,17 @@ document.addEventListener('keydown', (e) => {
     askDelete();
   } else if ((key === 'ArrowLeft' || key === 'ArrowRight') && !e.target.matches('.timeline-handle, input[type="range"]')) {
     step(key === 'ArrowLeft' ? -1 : 1);
+  } else if (trimming && inSession() && key.toLowerCase() === 'b') {
+    if (!e.repeat) addMarkerHere();
   } else if (trimming && key.toLowerCase() === 'i') {
     setStartHere();
   } else if (trimming && key.toLowerCase() === 'o') {
     setEndHere();
-  } else if (playing && key === ' ' && !e.target.matches('button')) {
+  } else if (playing && key === ' ' && (!e.target.matches('button') || (inSession() && e.target.closest('#trim, #markers-panel')))) {
     // Space on a focused button presses it; anywhere else, the video included, it
-    // plays the selection instead of the whole clip.
-    playSelection();
+    // plays the selection instead of the whole clip. In a session, it also plays and
+    // pauses right after a click on a marker or a button of the trim, which Enter presses.
+    playPause();
   } else {
     return;
   }
@@ -1697,16 +1861,25 @@ for (const button of document.querySelectorAll('[data-share]')) {
   };
 }
 
+// A size limit removed the item in the viewer: nothing is left to show, nor a card to go
+// back to.
+listen('storage-pruned', (e) => {
+  const { paths } = e.payload;
+  for (const list of ['items', 'deleted']) library[list] = library[list].filter((item) => !paths.includes(item.path));
+  if (paths.includes(library.current?.path)) closeViewer();
+});
+
 // New, trimmed, kept, tagged or removed items: the grid follows; an open viewer
 // keeps its video and only refreshes the details and the position. An item read
-// while a tag change was waiting or done may hold the tags of before: the change's
-// own event brings it again.
-listen('library-changed', async () => {
-  const tagsBefore = tagWrites.done;
+// while a change to its tags or markers was waiting or done may hold the ones of before:
+// the change's own event brings it again. Only the event of an item that arrived carries it.
+listen('library-changed', async ({ payload: arrived }) => {
+  if (arrived) itemArrived(arrived.path);
+  const writesBefore = itemWrites.done;
   await loadLibrary();
   if (!$('view-viewer').hidden && library.current) {
     const fresh = [...library.items, ...library.deleted].find((i) => i.path === library.current.path);
-    if (fresh && !tagWrites.waiting && tagWrites.done === tagsBefore) {
+    if (fresh && !itemWrites.waiting && itemWrites.done === writesBefore) {
       library.current = fresh;
       showDetails(fresh);
     }

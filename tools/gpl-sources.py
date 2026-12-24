@@ -52,7 +52,7 @@ GIT = [
     ("libvorbis", "1.3.7", "https://gitlab.xiph.org/xiph/vorbis.git", "2eac96b03ff67953354cb0a649c08aa3a23267ef", "FFmpeg (libvorbis)"),
     ("svt-av1", "2.3.0", "https://gitlab.com/AOMediaCodec/SVT-AV1.git", "6e69def4ec283fe0b71195671245c3b768bebdef", "FFmpeg (libsvtav1)"),
     ("aom", "3.12.0", "https://aomedia.googlesource.com/aom.git", "3b624af45b86646a20b11a9ff803aeae588cdee6", "FFmpeg (libaom)"),
-    ("mbedtls", "3.6.4", "https://github.com/Mbed-TLS/mbedtls.git", "c765c831e5c2a0971410692f92f7a81d6ec65ec2", "srt.dll, librist.dll"),
+    ("mbedtls", "3.6.4", "https://github.com/Mbed-TLS/mbedtls.git", "c765c831e5c2a0971410692f92f7a81d6ec65ec2", "srt.dll, librist.dll, obs-outputs.dll"),
     ("librist", "0.2.7", "https://code.videolan.org/rist/librist.git", "809390b3b75a259a704079d0fb4d8f1b5f7fa956", "librist.dll"),
     ("nv-codec-headers", "12.2.72.0", "https://github.com/FFmpeg/nv-codec-headers.git", "c69278340ab1d5559c7d7bf0edf615dc33ddbba7", "FFmpeg (NVENC headers)"),
     ("amf", "1.4.36", "https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git", "16f7d73e0b45c473e903e46981ed0b91efc4c091", "FFmpeg and obs-ffmpeg (AMF headers)"),
