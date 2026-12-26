@@ -6,12 +6,12 @@
 
 O Laurel guarda os últimos segundos do jogo que você está jogando. Quando acontece algo bom, aperte **F8** e isso vira um clipe. Ele acha os seus jogos sozinho, grava o som do jogo separado da sua voz e deixa tudo no seu PC.
 
-![A biblioteca do Laurel, com clipes e capturas de tela de Balatro, ARC Raiders, Deadlock e Overwatch agrupados por dia](docs/images/library.pt-BR.webp)
+![A biblioteca do Laurel, com clipes, uma captura de tela e uma sessão inteira de ARC Raiders, Deadlock, Balatro e Overwatch agrupados por dia](docs/images/library.pt-BR.webp)
 
 - **Nada para configurar antes de jogar.** O Laurel acha os jogos da Steam, da Epic, da Riot e da Xbox, e alguns de fora dessas lojas, como o Minecraft. Ele começa a gravar quando um jogo abre e para quando ele fecha. Se algum ficar de fora, você pode adicioná-lo.
 - **Sua voz numa faixa só dela.** Cada clipe tem uma faixa com o som do jogo, outra com o seu microfone e uma com os dois. O Discord e a música ficam de fora, a não ser que você queira.
 - **Clipes das suas conquistas da Steam.** Quando você desbloqueia uma que poucos jogadores têm, o Laurel salva o clipe sozinho.
-- **O jogo inteiro, se você quiser.** A partir da versão 1.1.0, o Laurel também pode gravar cada jogo do começo ao fim. Aí o **F8** marca o momento na gravação, e você corta os clipes depois. Isso vem desligado.
+- **O jogo inteiro, se você quiser.** O Laurel também pode gravar cada jogo do começo ao fim. Aí o **F8** marca o momento na gravação, e você corta os clipes depois. Isso vem desligado.
 - **Uma biblioteca para achar os clipes depois.** Busque, filtre por jogo, ponha etiquetas e use **Manter** nos que o limite de espaço não pode remover.
 
 ![O visualizador, com o corte de um clipe de Balatro em volta do momento em que uma conquista foi desbloqueada](docs/images/trim.pt-BR.webp)
@@ -52,7 +52,7 @@ Quando você fecha a janela, o Laurel continua na bandeja, ao lado do relógio. 
 
 Dá para mudar os atalhos, a duração dos clipes, a qualidade do vídeo, o microfone e a pasta em **Configurações**. Os clipes e as capturas de tela usam até 50 GB e, depois disso, o Laurel remove os mais antigos que você não marcou com **Manter**; o limite fica em **Configurações > Armazenamento**.
 
-**Para gravar jogos inteiros** (a partir da versão 1.1.0), escolha **Sessão inteira** em **Configurações > Gravação > O que gravar**. Durante o jogo, o **F8** põe um marcador na gravação, em vez de salvar um clipe. Quando o jogo fechar, abra a sessão na biblioteca, clique num marcador e salve aquele trecho como um clipe. Com as configurações de vídeo que já vêm no Laurel, uma sessão ocupa cerca de 8,4 GB por hora. A que tem menos de 1 minuto e nenhum marcador é descartada. As sessões têm um limite só delas, também de 50 GB: acima dele, as mais antigas são apagadas de vez, sem passar pela Lixeira, a não ser as que você marcou com **Manter**.
+**Para gravar jogos inteiros**, escolha **Sessão inteira** em **Configurações > Gravação > O que gravar**. Durante o jogo, o **F8** põe um marcador na gravação, em vez de salvar um clipe. Quando o jogo fechar, abra a sessão na biblioteca, clique num marcador e salve aquele trecho como um clipe. Com as configurações de vídeo que já vêm no Laurel, uma sessão ocupa cerca de 8,4 GB por hora. A que tem menos de 1 minuto e nenhum marcador é descartada. As sessões têm um limite só delas, também de 50 GB: acima dele, as mais antigas são apagadas de vez, sem passar pela Lixeira, a não ser as que você marcou com **Manter**.
 
 As versões novas aparecem no próprio Laurel e só são instaladas quando você clica em **Instalar e reiniciar**. Para desinstalar, use a lista de aplicativos instalados do Windows: os seus clipes ficam.
 

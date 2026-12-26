@@ -6,12 +6,12 @@
 
 Laurel keeps the last seconds of the game you are playing. When something good happens, press **F8** and it becomes a clip. Laurel finds your games by itself, records the game's sound separately from your voice, and keeps everything on your PC.
 
-![Laurel's library, with clips and screenshots of Balatro, ARC Raiders, Deadlock and Overwatch grouped by day](docs/images/library.en.webp)
+![Laurel's library, with clips, a screenshot and a whole session of ARC Raiders, Deadlock, Balatro and Overwatch grouped by day](docs/images/library.en.webp)
 
 - **No setup before you play.** Laurel finds the games from Steam, Epic, Riot and Xbox, and some from elsewhere, such as Minecraft. It starts to record when a game opens and stops when it closes. If it misses one, you can add it.
 - **Your voice on its own track.** Each clip has a track with the game's sound, another with your microphone, and one with both. Discord and music stay out, unless you want them in.
 - **Clips of your Steam achievements.** When you unlock one that few players have, Laurel saves the clip by itself.
-- **The whole game, if you want it.** From version 1.1.0 on, Laurel can also record each game from start to end. **F8** then marks the moment in the recording, and you cut the clips later. It is off until you turn it on.
+- **The whole game, if you want it.** Laurel can also record each game from start to end. **F8** then marks the moment in the recording, and you cut the clips later. It is off until you turn it on.
 - **A library to find clips later.** Search, filter by game, put tags on clips, and use **Keep** on the ones that the size limit must not remove.
 
 ![The viewer, with the trim of a Balatro clip around the moment an achievement was unlocked](docs/images/trim.en.webp)
@@ -52,7 +52,7 @@ When you close the window, Laurel keeps running in the tray, next to the clock. 
 
 You can change the hotkeys, the length of the clips, the video quality, the microphone and the folder in **Settings**. Clips and screenshots use up to 50 GB, and then Laurel removes the oldest ones that you did not mark with **Keep**; the limit is in **Settings > Storage**.
 
-**To record whole games** (from version 1.1.0 on), choose **Whole session** in **Settings > Recording > What to record**. During the game, **F8** puts a marker in the recording instead of saving a clip. When the game closes, open the session in the library, click a marker and save that part as a clip. With the video settings Laurel comes with, a session takes about 8.4 GB per hour. One under 1 minute with no marker is not kept. Sessions have a limit of their own, also 50 GB: past it, the oldest ones are deleted for good, without going to the Recycle Bin, unless you marked them with **Keep**.
+**To record whole games**, choose **Whole session** in **Settings > Recording > What to record**. During the game, **F8** puts a marker in the recording instead of saving a clip. When the game closes, open the session in the library, click a marker and save that part as a clip. With the video settings Laurel comes with, a session takes about 8.4 GB per hour. One under 1 minute with no marker is not kept. Sessions have a limit of their own, also 50 GB: past it, the oldest ones are deleted for good, without going to the Recycle Bin, unless you marked them with **Keep**.
 
 New versions show up in Laurel itself, and are installed only when you click **Install and restart**. To uninstall, use the list of installed apps in Windows: your clips stay.
 

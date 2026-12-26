@@ -66,8 +66,6 @@ Um som confirma que deu certo. Os arquivos vão para a pasta **Laurel**, dentro 
 
 ## Gravar a sessão inteira
 
-*A partir da versão 1.1.0.*
-
 Em vez de guardar só os últimos segundos, o Laurel pode gravar cada jogo do começo ao fim, num arquivo só. Você joga, marca os momentos bons com o **F8** e tira os clipes depois.
 
 **Ligar:** em **Configurações > Gravação > O que gravar**, troque **Só clipes** por **Sessão inteira**. Vale para todos os jogos, e a gravação começa sozinha quando um jogo abre. A troca vale na hora, também no meio de um jogo. A gravação da tela fora dos jogos continua só com clipes, e ali o **F8** salva um clipe como antes.
@@ -120,8 +118,6 @@ A biblioteca é a tela inicial, com os clipes, as sessões e as capturas de tela
 
 ## Rever e cortar uma sessão
 
-*A partir da versão 1.1.0.*
-
 As sessões ficam na biblioteca, no filtro **Sessões**. No cartão, uma faixa embaixo da imagem mostra onde estão os marcadores.
 
 1. Abra a sessão. Embaixo do vídeo há duas barras: a de cima mostra alguns minutos, e a de baixo, a sessão inteira. Clique em qualquer uma para ir àquele ponto.
@@ -163,7 +159,7 @@ O Laurel já vem pronto para usar. Estas são as opções que mais se mudam:
 
 | Onde | Opção | Como vem | Para que serve |
 |---|---|---|---|
-| **Gravação** | **O que gravar** | **Só clipes** | Com **Sessão inteira**, cada jogo é gravado do começo ao fim (a partir da versão 1.1.0) |
+| **Gravação** | **O que gravar** | **Só clipes** | Com **Sessão inteira**, cada jogo é gravado do começo ao fim |
 | **Gravação** | **Duração do clipe** | 30 segundos | Quanto o clipe guarda de antes do atalho: de 15 segundos a 5 minutos |
 | **Gravação** | **Resolução** e **Taxa de quadros** | A do monitor, a 60 fps | Valores menores pesam menos no PC |
 | **Gravação** | **Taxa de bits** | 20000 kbps | Menos gera arquivos menores, com menos qualidade de imagem |
@@ -174,7 +170,7 @@ O Laurel já vem pronto para usar. Estas são as opções que mais se mudam:
 | **Jogos** | **Jogos instalados** e **Seus jogos** | Todos os jogos que o Laurel achou | Parar de gravar um jogo ou adicionar um que ele não achou |
 | **Armazenamento** | **Pasta de captura** | **Laurel**, dentro de **Vídeos** | Onde ficam os clipes, as sessões e as capturas de tela |
 | **Armazenamento** | **Limite de tamanho dos clipes e capturas de tela** | 50 GB | Quanto espaço os clipes e as capturas de tela podem usar |
-| **Armazenamento** | **Limite de tamanho das sessões** | 50 GB | Quanto espaço as sessões inteiras podem usar (a partir da versão 1.1.0) |
+| **Armazenamento** | **Limite de tamanho das sessões** | 50 GB | Quanto espaço as sessões inteiras podem usar |
 | **Notificações** | **Mostrar avisos sobre os jogos** | Desligado | Um aviso curto sobre o jogo quando um clipe é salvo. Alguns jogos podem ter uma leve instabilidade enquanto ele aparece |
 | **Aparência** | **Animações** | Ligado | Transições suaves nas telas do Laurel. Se as animações estiverem desligadas no Windows, o Laurel também não as usa |
 
