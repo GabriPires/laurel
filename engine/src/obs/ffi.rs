@@ -128,6 +128,15 @@ pub struct encoder_packet_time {
     pub pir: u64,
 }
 
+pub type audio_output_callback_t = unsafe extern "C" fn(param: *mut c_void, mix_idx: usize, data: *mut audio_data);
+/// media-io/audio-io.h, with MAX_AV_PLANES (media-io-defs.h).
+#[repr(C)]
+pub struct audio_data {
+    pub data: [*mut u8; 8],
+    pub frames: u32,
+    pub timestamp: u64,
+}
+
 pub type packet_callback_t = unsafe extern "C" fn(output: *mut obs_output_t, packet: *mut c_void, time: *mut encoder_packet_time, param: *mut c_void);
 pub type signal_callback_t = unsafe extern "C" fn(data: *mut c_void, cd: *mut calldata_t);
 pub type raw_video_callback_t = unsafe extern "C" fn(param: *mut c_void, frame: *mut video_data);
@@ -157,6 +166,8 @@ extern "C" {
     pub fn obs_post_load_modules();
     pub fn obs_get_video() -> *mut video_t;
     pub fn obs_get_audio() -> *mut audio_t;
+    pub fn obs_add_raw_audio_callback(mix_idx: usize, conversion: *const c_void, callback: audio_output_callback_t, param: *mut c_void);
+    pub fn obs_remove_raw_audio_callback(mix_idx: usize, callback: audio_output_callback_t, param: *mut c_void);
     pub fn obs_set_output_source(channel: u32, source: *mut obs_source_t);
     pub fn obs_scene_create(name: *const c_char) -> *mut obs_scene_t;
     pub fn obs_scene_release(scene: *mut obs_scene_t);
@@ -228,6 +239,7 @@ extern "C" {
     pub fn obs_output_add_packet_callback(output: *mut obs_output_t, callback: packet_callback_t, param: *mut c_void);
     pub fn obs_output_start(output: *mut obs_output_t) -> bool;
     pub fn obs_output_stop(output: *mut obs_output_t);
+    pub fn obs_output_force_stop(output: *mut obs_output_t);
     pub fn obs_output_end_data_capture(output: *mut obs_output_t);
     pub fn obs_output_active(output: *const obs_output_t) -> bool;
     pub fn obs_output_get_last_error(output: *mut obs_output_t) -> *const c_char;

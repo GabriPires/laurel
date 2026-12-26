@@ -2628,8 +2628,16 @@ fn check_sessions(app: &AppHandle, engine: &Engine) -> Result<(), String> {
         let interrupted = std::cell::RefCell::new(String::new());
         with_quiet_window(&shell, name, || {
             wait_until("a session to interrupt", &recording)?;
-            std::thread::sleep(Duration::from_secs(4));
             let recorded = || Ok::<String, String>(status()?["session"]["path"].as_str().unwrap_or_default().to_string());
+
+            // A41: the PC sleeps, and the session goes on in another file.
+            let slept = recorded()?;
+            engine.request("simulateSleep", json!({ "secs": 11 }), SHOT_TIMEOUT)?;
+            wait_until("a session in another file after a sleep", &|| recording() && recorded().is_ok_and(|path| path != slept))?;
+            wait_until("the short session from before the sleep to be discarded", &|| !Path::new(&slept).exists())?;
+            log!("[selftest] video held for 11 s during a session: {slept} ended, {} recorded; {}", recorded()?, detector.snapshot());
+
+            std::thread::sleep(Duration::from_secs(4));
             let path = recorded()?;
             save_clip(app, ClipSource::Tray);
             wait_until("a marker in the session to interrupt", &|| library.markers(&path).is_ok_and(|m| !m.is_empty()))?;

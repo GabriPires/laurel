@@ -8,18 +8,20 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::frames;
+use crate::gap;
 use crate::hook_stop;
 use crate::obs::{
-    clear_output_channel, cstr, encoder_takes_textures, ffi, list_source_property, opt_string, watch_audio_events, watch_shared_texture_failures, AudioEvent, Data,
-    Encoder, Obs, Output, Scene, SharedSource, Source, WatchedOutput, note_stop_signal, take_nvenc_texture_failure,
+    self, clear_output_channel, cstr, encoder_takes_textures, ffi, list_source_property, opt_string, watch_audio_events, watch_shared_texture_failures, AudioEvent, Data,
+    Encoder, Obs, Output, Scene, SharedSource, SoundClock, Source, WatchedOutput, note_stop_signal, take_nvenc_texture_failure,
 };
 use crate::session::{NewFile, SessionOutput};
 
@@ -548,6 +550,7 @@ pub struct RecorderConfig {
     pub mic_noise: MicNoise,
     pub clips_dir: PathBuf,
     pub output_size: (u32, u32),
+    pub fps: u32,
     /// The canvas the capture is fitted into.
     pub canvas: (u32, u32),
     /// When false only the capture source is created (no audio, encoders or
@@ -562,9 +565,12 @@ pub struct Recorder {
     // Field order matters for drop: outputs first, then encoders, then sources.
     /// The replay buffer.
     output: Option<Output>,
-    /// Whether the output was told to stop and not started since: OBS keeps it
-    /// active for a moment longer (see set_recording).
-    stopping: bool,
+    /// Whether the replay buffer was last told to record. OBS keeps one told to stop
+    /// active for a moment longer (see set_recording), and one that a gap in the video
+    /// ended is started again (see recover).
+    replay_wanted: bool,
+    /// The gap in the video at which the outputs ended (A41), until `recover` is done.
+    gap: Option<Gap>,
     /// The recording of whole sessions (spec record.full-session).
     session: Option<SessionOutput>,
     video: Option<Encoder>,
@@ -603,8 +609,8 @@ pub struct Recorder {
     mic_device: String,
     mic_noise: MicNoise,
     mic_recording: bool,
-    saved_tx: *mut Sender<()>,
-    saved_rx: Receiver<()>,
+    replay_signals: *mut ReplaySignals,
+    replay_rx: Receiver<ReplaySignal>,
     output_size: (u32, u32),
     /// Whether captures draw the mouse cursor (spec capture.cursor).
     cursor: bool,
@@ -614,18 +620,56 @@ pub struct Recorder {
     fallbacks: Vec<(String, String)>,
     /// A28: the NVENC encoder OBS rerouted the texture encoder to, and why.
     encoder_copy: Option<(String, String)>,
-    /// A37: the watch on the frames the encoder skips, while an output records.
+    /// The watch on the frames while an output records: the ones the encoder skips (A37),
+    /// and the gaps (A41).
     frames: Option<frames::Watch>,
 }
 
-unsafe extern "C" fn on_replay_saved(data: *mut c_void, _cd: *mut ffi::calldata_t) {
-    let tx = &*(data as *const Sender<()>);
-    let _ = tx.send(());
+/// A gap in the video at which the outputs ended (A41).
+struct Gap {
+    /// How much video it skipped.
+    skipped: Duration,
+    found: Instant,
+    sound: SoundClock,
 }
 
-/// The replay buffer's "stop" signal, only for what note_stop_signal does with it.
-unsafe extern "C" fn on_replay_stopped(_data: *mut c_void, cd: *mut ffi::calldata_t) {
+/// How long a recording waits for OBS's sound after a gap; it starts anyway then.
+const SOUND_LIMIT: Duration = Duration::from_secs(120);
+/// How long a request to start waits for it: the app waits 10 s for the answer.
+const SOUND_LIMIT_ASKED: Duration = Duration::from_secs(5);
+
+/// What the replay buffer says to a clip being saved.
+enum ReplaySignal {
+    Saved,
+    /// It ended, and answers no save asked for before.
+    Stopped,
+}
+
+/// What OBS's threads share with the recorder about the replay buffer.
+struct ReplaySignals {
+    tx: Sender<ReplaySignal>,
+    /// Whether it signaled its stop since it last started.
+    stopped: AtomicBool,
+}
+
+unsafe extern "C" fn on_replay_saved(data: *mut c_void, _cd: *mut ffi::calldata_t) {
+    let signals = &*(data as *const ReplaySignals);
+    let _ = signals.tx.send(ReplaySignal::Saved);
+}
+
+unsafe extern "C" fn on_replay_stopped(data: *mut c_void, cd: *mut ffi::calldata_t) {
+    let signals = &*(data as *const ReplaySignals);
+    signals.stopped.store(true, Ordering::SeqCst);
+    let _ = signals.tx.send(ReplaySignal::Stopped);
     let _ = note_stop_signal(cd);
+}
+
+/// Each packet, right before the replay buffer gets it: at a gap (A41) it ends there.
+unsafe extern "C" fn on_replay_packet(output: *mut ffi::obs_output_t, _packet: *mut c_void, _time: *mut ffi::encoder_packet_time, param: *mut c_void) {
+    let signals = &*(param as *const ReplaySignals);
+    if gap::pending() && !signals.stopped.load(Ordering::SeqCst) {
+        gap::end(output);
+    }
 }
 
 /// The two outputs, for the threads that watch them.
@@ -652,12 +696,13 @@ impl Recorder {
         // is cleared at the end.
         let hook_stop = hook_stop::Watch::start();
         scene.set_output_channel(VIDEO_CHANNEL);
-        let (tx, saved_rx) = channel();
-        let saved_tx = Box::into_raw(Box::new(tx));
+        let (tx, replay_rx) = channel();
+        let replay_signals = Box::into_raw(Box::new(ReplaySignals { tx, stopped: AtomicBool::new(false) }));
         if !cfg.record {
             return Ok(Recorder {
                 output: None,
-                stopping: false,
+                replay_wanted: false,
+                gap: None,
                 session: None,
                 video: None,
                 _encoders: vec![],
@@ -683,8 +728,8 @@ impl Recorder {
                 mic_device: cfg.mic_device.clone(),
                 mic_noise: cfg.mic_noise,
                 mic_recording: false,
-                saved_tx,
-                saved_rx,
+                replay_signals,
+                replay_rx,
                 output_size: cfg.output_size,
                 cursor: cfg.cursor,
                 video_choices,
@@ -746,14 +791,16 @@ impl Recorder {
         for (track, encoder) in encoders.iter().enumerate() {
             output.set_audio_encoder(encoder, track);
         }
-        output.connect("saved", on_replay_saved, saved_tx.cast());
-        output.connect("stop", on_replay_stopped, std::ptr::null_mut());
+        output.connect("saved", on_replay_saved, replay_signals.cast());
+        output.connect("stop", on_replay_stopped, replay_signals.cast());
+        output.add_packet_callback(on_replay_packet, replay_signals.cast());
         let session = SessionOutput::new(&encoders)?;
-        let frames = Some(frames::start(watched(&output, &session)));
+        let frames = Some(frames::start(watched(&output, &session), cfg.fps));
 
         let mut rec = Recorder {
             output: Some(output),
-            stopping: false,
+            replay_wanted: false,
+            gap: None,
             session: Some(session),
             video: None,
             _encoders: encoders,
@@ -779,8 +826,8 @@ impl Recorder {
             mic_device: cfg.mic_device.clone(),
             mic_noise: cfg.mic_noise,
             mic_recording: false,
-            saved_tx,
-            saved_rx,
+            replay_signals,
+            replay_rx,
             output_size: cfg.output_size,
             cursor: cfg.cursor,
             video_choices,
@@ -843,15 +890,73 @@ impl Recorder {
     /// Waits for the outputs that are ending. Their encoders stop with the last of
     /// them, and an output that starts right then may find an encoder that OBS says
     /// is ready and that is being shut down: it would record nothing. The wait has no
-    /// limit of its own: if the end never comes (A25), health.rs ends the engine.
+    /// limit of its own: if the end never comes (A25), health.rs ends the engine. A gap in
+    /// the video (A41), found before or during the wait, ends them both.
     fn settle_outputs(&mut self) {
-        if let Some(output) = self.output.as_ref().filter(|_| !self.stays_active()) {
+        self.settle_ending(gap::pending());
+        if gap::pending() {
+            self.settle_ending(true);
+            obs::settle_late_frames();
+            self.gap = Some(Gap { skipped: gap::outputs_ended(), found: Instant::now(), sound: SoundClock::start() });
+        }
+    }
+
+    /// Settles the outputs for one to start, and keeps a gap from being found until the
+    /// guard goes.
+    fn settle_to_start(&mut self) -> MutexGuard<'static, ()> {
+        loop {
+            self.settle_outputs();
+            if let Some(gap) = &self.gap {
+                gap.sound.wait(SOUND_LIMIT_ASKED);
+            }
+            let starting = gap::hold();
+            if !gap::pending() {
+                return starting;
+            }
+        }
+    }
+
+    /// Waits for the outputs that are ending, which with `all` are both.
+    fn settle_ending(&self, all: bool) {
+        if let Some(output) = self.output.as_ref().filter(|_| all || !self.stays_active()) {
             output.settle();
         }
-        if let Some(session) = self.session.as_ref().filter(|s| !s.records()) {
+        if let Some(session) = self.session.as_ref().filter(|s| all || !s.records()) {
             session.settle();
         }
-        self.stopping = false;
+    }
+
+    /// Goes on after a gap in the video (A41), if there was one: waits for the outputs,
+    /// which end at it, and, once OBS's sound is that of now, starts the replay buffer
+    /// again if it was recording, and has the app told of the session that ended, to start
+    /// the next one. Until then it is called again (gap::look). The capture stays as it is.
+    /// An engine that cannot record again ends for the app to start another.
+    pub fn recover(&mut self) {
+        if gap::pending() {
+            self.settle_outputs();
+        }
+        let Some(gap) = &self.gap else { return };
+        if !gap.sound.wait(Duration::from_millis(200)) && gap.found.elapsed() < SOUND_LIMIT {
+            return;
+        }
+        let (skipped, took) = (gap.skipped, gap.found.elapsed());
+        self.gap = None;
+        gap::recovered();
+        let mut again = "there is no replay buffer to start again".to_string();
+        if self.replay_wanted {
+            again = "the replay buffer started again".into();
+            if !self.active() {
+                if let Err(e) = self.start_output() {
+                    again = format!("the replay buffer did not start again: {e}");
+                    crate::health::encoder_failed(&e);
+                }
+            }
+        }
+        self.follow_recording();
+        log!("[laurel] gap: {:.0} s of video skipped at once, as when the PC sleeps; the recording ended there, and {again} ({:.1} s for the sound)", skipped.as_secs_f64(), took.as_secs_f64());
+        if let Some(session) = &self.session {
+            session.tell_gap();
+        }
     }
 
     /// Starts the encoders, with the outputs settled. A video encoder that cannot
@@ -882,9 +987,20 @@ impl Recorder {
 
     /// Starts the replay buffer, once a stop under way has ended.
     fn start_output(&mut self) -> Result<(), String> {
-        self.settle_outputs();
+        let _starting = self.settle_to_start();
         self.start_encoders()?;
-        self.output()?.start().map_err(|e| format!("the replay buffer could not start: {}", e.unwrap_or_else(|| "OBS gave no reason".into())))
+        unsafe { &*self.replay_signals }.stopped.store(false, Ordering::SeqCst);
+        self.output()?.start().map_err(|e| format!("the replay buffer could not start: {}", e.unwrap_or_else(|| "OBS gave no reason".into())))?;
+        self.replay_wanted = true;
+        self.output_started();
+        Ok(())
+    }
+
+    /// An output started: the gaps from here on are of its recording.
+    fn output_started(&self) {
+        if let Some(frames) = &self.frames {
+            frames.output_started();
+        }
     }
 
     /// A28: an NVENC texture encoder that started may have been rerouted by OBS to
@@ -940,11 +1056,11 @@ impl Recorder {
             (true, false) => self.start_output(),
             (false, true) => {
                 self.output()?.stop();
-                self.stopping = true;
                 Ok(())
             }
             _ => Ok(()),
         };
+        self.replay_wanted = enabled && result.is_ok();
         self.follow_recording();
         result?;
         log!("[laurel] recording {}", if enabled { "resumed" } else { "paused" });
@@ -963,11 +1079,12 @@ impl Recorder {
         if !self.session()?.wants_start(path)? {
             return Ok(());
         }
-        self.settle_outputs();
+        let _starting = self.settle_to_start();
         let file = NewFile::create(path)?;
         self.start_encoders()?;
         self.session()?.start(&file)?;
         file.keep();
+        self.output_started();
         self.follow_recording();
         log!("[laurel] session recording to {}", path.display());
         Ok(())
@@ -1253,14 +1370,32 @@ impl Recorder {
     /// Saves the replay buffer to a file and returns its path (spec record.replay-buffer).
     pub fn save_clip(&self, timeout: Duration) -> Result<PathBuf, String> {
         let output = self.output()?;
+        while self.replay_rx.try_recv().is_ok() {}
+        // Nor does it answer at a gap in the video (A41), before or after it is found.
+        const AT_A_GAP: &str = "not recording: the recording starts again after a gap in the video, as when the PC sleeps";
+        if gap::pending() || self.gap.is_some() {
+            return Err(AT_A_GAP.into());
+        }
         // Told to stop, the replay buffer is still active for a moment, and it ends
         // without answering a save asked for then (issue #32).
         if !self.stays_active() {
             return Err("not recording: no game is being captured".into());
         }
-        while self.saved_rx.try_recv().is_ok() {}
         output.call("save", None)?;
-        self.saved_rx.recv_timeout(timeout).map_err(|_| "timed out waiting for the replay to be saved".to_string())?;
+        let asked = Instant::now();
+        let mut signal = self.replay_rx.recv_timeout(timeout);
+        if let Ok(ReplaySignal::Stopped) = signal {
+            // A clip already being written is completed all the same, and OBS says that it
+            // is saved right after.
+            let left = if output.writes_clip()? { timeout.saturating_sub(asked.elapsed()) } else { Duration::from_millis(100) };
+            signal = self.replay_rx.recv_timeout(left).or(signal);
+        }
+        match signal {
+            Ok(ReplaySignal::Saved) => {}
+            Ok(ReplaySignal::Stopped) if gap::pending() => return Err(AT_A_GAP.into()),
+            Ok(ReplaySignal::Stopped) => return Err("not recording: the replay buffer stopped before the clip was saved".into()),
+            Err(_) => return Err("timed out waiting for the replay to be saved".into()),
+        }
         let path = output.call("get_last_replay", Some("path"))?.map(PathBuf::from).ok_or_else(|| "replay saved but no path reported".to_string())?;
         // A38: the first step of a save after OBS's "Wrote replay buffer" line.
         log!("[laurel] clip: path from OBS: {}", path.display());
@@ -1308,7 +1443,7 @@ impl Recorder {
 
     /// Whether the replay buffer runs and was not told to stop.
     fn stays_active(&self) -> bool {
-        self.active() && !self.stopping
+        self.active() && self.replay_wanted
     }
 
     /// The outputs, for the health watch (A25); none with --no-output.
@@ -1323,9 +1458,6 @@ impl Drop for Recorder {
         // the field is dropped.
         if let Some(session) = self.session.as_ref().filter(|s| s.records()) {
             session.stop();
-        }
-        if let Some(frames) = self.frames.take() {
-            frames.stop();
         }
         // The engine's orderly end clears no stop signal (the owner's decision of
         // 2026-11-11 leaves that open): the sources below stop without the watch.
@@ -1351,12 +1483,18 @@ impl Drop for Recorder {
         }
         if let Some(output) = &self.output {
             output.stop();
-            output.disconnect("saved", on_replay_saved, self.saved_tx.cast());
         }
         for ch in [VIDEO_CHANNEL, GAME_AUDIO_CHANNEL, PC_AUDIO_CHANNEL, MIC_CHANNEL] {
             clear_output_channel(ch);
         }
-        unsafe { drop(Box::from_raw(self.saved_tx)) };
+        // The outputs end here, before what their callbacks use, and with the frame watch
+        // still on: a gap in the video ends them too (A41).
+        self.output = None;
+        self.session = None;
+        if let Some(frames) = self.frames.take() {
+            frames.stop();
+        }
+        unsafe { drop(Box::from_raw(self.replay_signals)) };
     }
 }
 

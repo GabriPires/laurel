@@ -16,7 +16,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use laurel_app_core::detect::NewSessionFile;
+use laurel_app_core::detect::{NewSessionFile, SessionEnd};
 use laurel_app_core::recovery::{recover, remove_unfinished_copies, Next, NotRecovered, Recovered, Recovery};
 use laurel_app_core::sessions::keep_or_discard;
 use laurel_app_core::storage::session_path;
@@ -93,8 +93,8 @@ impl EngineEvents {
                             app.state::<SessionRecovery>().look();
                         }
                         Event::Ended(session) => {
-                            let (path, error) = (session["path"].as_str().unwrap_or_default().to_string(), session["error"].as_str());
-                            let game = app.state::<Arc<Detector>>().session_ended(&path, error);
+                            let path = session["path"].as_str().unwrap_or_default().to_string();
+                            let game = app.state::<Arc<Detector>>().session_ended(&path, SessionEnd::told(&session));
                             // Another thread: a file can take minutes to reach another drive.
                             let (app, done) = (app.clone(), done.clone());
                             let recorded_ms = session["recordedMs"].as_u64().unwrap_or_default();

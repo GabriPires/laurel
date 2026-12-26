@@ -155,9 +155,6 @@ pub fn recover(library: &Library, session: &PendingSession, free: &dyn Fn(&Path)
                         damaged = Some(kept);
                     }
                 }
-                if let Err(e) = library.end_markers_at(path, whole.duration_ms) {
-                    log(&format!("session: the markers of {name} past its end stay there: {e}"));
-                }
             }
             whole.duration_ms
         }

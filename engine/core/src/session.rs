@@ -18,12 +18,22 @@ pub enum Phase {
     Stopping,
 }
 
+/// How a session ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    /// As it was told to.
+    Complete,
+    /// Why it ended before it was told to, or why the file lacks its end.
+    Failed(String),
+    /// At a gap in the video, before it was told to (A41).
+    Gap,
+}
+
 /// A session that ended, with its file complete.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ended {
     pub path: String,
-    /// Why it ended before it was told to, or why the file lacks its end.
-    pub error: Option<String>,
+    pub end: End,
 }
 
 /// What a request to record a session to a file has to do.
@@ -51,6 +61,8 @@ struct Current {
     write_error: Option<String>,
     /// Why OBS stopped the output, when nothing had told it to.
     stop_error: Option<String>,
+    /// A gap in the video ended it before it was told to stop.
+    gap: bool,
 }
 
 impl SessionWatch {
@@ -81,7 +93,7 @@ impl SessionWatch {
     /// The output is about to be started with this file: what OBS says from now on is
     /// about it.
     pub fn starting(&mut self, path: &str) {
-        self.current = Some(Current { path: path.to_string(), phase: Phase::Recording, stopped: false, cannot_open: false, write_error: None, stop_error: None });
+        self.current = Some(Current { path: path.to_string(), phase: Phase::Recording, stopped: false, cannot_open: false, write_error: None, stop_error: None, gap: false });
     }
 
     /// The output did not start; why, with OBS's message for the output, if any.
@@ -100,6 +112,18 @@ impl SessionWatch {
         if let Some(current) = &mut self.current {
             current.phase = Phase::Stopping;
         }
+    }
+
+    /// There is a gap in the video (A41), and the output is about to get a packet: whether
+    /// the output has to be ended there. Its video ends then, whatever it was told; one
+    /// that stopped still gets packets until its encoders stop, and is left alone.
+    pub fn end_at_gap(&mut self) -> bool {
+        let Some(current) = self.current.as_mut().filter(|c| !c.stopped) else { return false };
+        if current.phase == Phase::Recording {
+            current.phase = Phase::Stopping;
+            current.gap = true;
+        }
+        true
     }
 
     /// The output's "stop" signal, with its code and its last message.
@@ -125,7 +149,12 @@ impl SessionWatch {
             SessionLine::WriteFailed(reason) => current.write_error = Some(reason.clone()),
             SessionLine::Complete => {
                 let ended = self.current.take()?;
-                return Some(Ended { path: ended.path, error: ended.write_error.or(ended.stop_error) });
+                let end = match ended.write_error.or(ended.stop_error) {
+                    Some(why) => End::Failed(why),
+                    None if ended.gap => End::Gap,
+                    None => End::Complete,
+                };
+                return Some(Ended { path: ended.path, end });
             }
         }
         None

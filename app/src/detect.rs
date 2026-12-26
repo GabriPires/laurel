@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use laurel_app_core::clip::RequestError;
-use laurel_app_core::detect::{self as core, Choices, Config, EngineLink, Notice, Reporter};
+use laurel_app_core::detect::{self as core, Choices, Config, EngineLink, Notice, Reporter, SessionEnd};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -220,10 +220,10 @@ impl Detector {
         self.core.records_session()
     }
 
-    /// The engine told that the session in the file `path` ended, and the error that
-    /// ended it, if any: the game's name, when the session was asked for here.
-    pub fn session_ended(&self, path: &str, error: Option<&str>) -> Option<String> {
-        self.core.session_ended(path, error).map(|game| game.name)
+    /// The engine told that the session in the file `path` ended, and how: the game's
+    /// name, when the session was asked for here.
+    pub fn session_ended(&self, path: &str, end: SessionEnd) -> Option<String> {
+        self.core.session_ended(path, end).map(|game| game.name)
     }
 
     /// The files of the sessions still being written.

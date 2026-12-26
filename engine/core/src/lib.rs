@@ -8,6 +8,7 @@
 
 pub mod encoders;
 pub mod frames;
+pub mod gap;
 pub mod hook_stop;
 pub mod obs_lines;
 pub mod requests;

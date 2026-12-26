@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, SyncSender};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use laurel_engine_core::frames::FrameCounts;
 use laurel_engine_core::obs_lines::{self, AudioLine, AudioLines, Level};
@@ -378,6 +378,72 @@ pub fn frame_counts() -> FrameCounts {
             total: ffi::video_output_get_total_frames(video),
             lagged: ffi::obs_get_lagged_frames(),
         }
+    }
+}
+
+/// Waits, once the outputs ended at a gap in the video (A41), until OBS has gone through
+/// the late frames still queued for an encoder that copies each frame. They go to nobody,
+/// so fast, but an encoder that started meanwhile would get the rest: until they are gone,
+/// the video output counts far more frames than it renders. (A texture encoder's queue
+/// goes away with it.) Hours of them take well under a second; after 2 s it goes on
+/// anyway.
+pub fn settle_late_frames() {
+    const LOOK: Duration = Duration::from_millis(20);
+    let total = || unsafe { ffi::video_output_get_total_frames(ffi::obs_get_video()) };
+    let mut last = total();
+    for _ in 0..100 {
+        std::thread::sleep(LOOK);
+        let now = total();
+        // At its own rate, a video of 120 fps has 3 frames in 20 ms; the late ones go by
+        // in thousands.
+        if now.wrapping_sub(last) <= 20 {
+            return;
+        }
+        last = now;
+    }
+}
+
+/// The time OBS's sound has reached: after the PC sleeps, it goes through all the time
+/// asleep, one block after another (A41). It listens to a mix that nothing records.
+pub struct SoundClock(());
+
+/// The time of the last block, on OBS's clock; 0 before the first one.
+static SOUND_AT: AtomicU64 = AtomicU64::new(0);
+/// The last of OBS's six mixes (MAX_AUDIO_MIXES); the tracks use the first three.
+const UNUSED_MIX: usize = 5;
+/// The sound runs behind the clock by what OBS buffers, up to about 1 s.
+const SOUND_LAG: Duration = Duration::from_secs(2);
+
+unsafe extern "C" fn on_sound(_param: *mut c_void, _mix: usize, data: *mut ffi::audio_data) {
+    SOUND_AT.store((*data).timestamp, Ordering::Relaxed);
+}
+
+impl SoundClock {
+    pub fn start() -> SoundClock {
+        SOUND_AT.store(0, Ordering::Relaxed);
+        unsafe { ffi::obs_add_raw_audio_callback(UNUSED_MIX, std::ptr::null(), on_sound, std::ptr::null_mut()) };
+        SoundClock(())
+    }
+
+    /// Waits up to `limit` for the sound to be that of now; whether it is.
+    pub fn wait(&self, limit: Duration) -> bool {
+        let asked = Instant::now();
+        loop {
+            let at = SOUND_AT.load(Ordering::Relaxed);
+            if at != 0 && uptime_ns().saturating_sub(at) <= SOUND_LAG.as_nanos() as u64 {
+                return true;
+            }
+            if asked.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(SETTLE_POLL);
+        }
+    }
+}
+
+impl Drop for SoundClock {
+    fn drop(&mut self) {
+        unsafe { ffi::obs_remove_raw_audio_callback(UNUSED_MIX, on_sound, std::ptr::null_mut()) };
     }
 }
 
@@ -819,6 +885,18 @@ impl Output {
 
     /// Calls a procedure of the output and returns a string result, if any.
     pub fn call(&self, proc_name: &str, result_key: Option<&str>) -> Result<Option<String>, String> {
+        self.call_proc(proc_name, result_key).map(Option::flatten)
+    }
+
+    /// Whether the replay buffer is writing a clip to its file. OBS answers without the
+    /// path then, and with an empty one if it saved none yet (obs-ffmpeg-mux.c).
+    pub fn writes_clip(&self) -> Result<bool, String> {
+        self.call_proc("get_last_replay", Some("path")).map(|path| path.is_none())
+    }
+
+    /// The result of a procedure: None if the answer does not have it, Some(None) if it
+    /// is there and empty.
+    fn call_proc(&self, proc_name: &str, result_key: Option<&str>) -> Result<Option<Option<String>>, String> {
         let name = cstr(proc_name);
         let mut cd = ffi::calldata_t { stack: std::ptr::null_mut(), size: 0, capacity: 0, fixed: false };
         unsafe {
@@ -832,7 +910,7 @@ impl Output {
                 let k = cstr(key);
                 let mut s: *const c_char = std::ptr::null();
                 if ffi::calldata_get_string(&cd, k.as_ptr(), &mut s) {
-                    value = opt_string(s);
+                    value = Some(opt_string(s));
                 }
             }
             ffi::calldata_free(&mut cd);
@@ -843,11 +921,6 @@ impl Output {
     pub fn connect(&self, signal: &str, callback: ffi::signal_callback_t, data: *mut c_void) {
         let s = cstr(signal);
         unsafe { ffi::signal_handler_connect(ffi::obs_output_get_signal_handler(self.0), s.as_ptr(), callback, data) }
-    }
-
-    pub fn disconnect(&self, signal: &str, callback: ffi::signal_callback_t, data: *mut c_void) {
-        let s = cstr(signal);
-        unsafe { ffi::signal_handler_disconnect(ffi::obs_output_get_signal_handler(self.0), s.as_ptr(), callback, data) }
     }
 }
 

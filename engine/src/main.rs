@@ -38,7 +38,7 @@
 //!                               mic [retry|on|off|device <id>|noise <off|speex|rnnoise>] |
 //!                               mics | crash |
 //!                               session start <full path>|stop |
-//!                               simulate device|stall|stall-hang|encoder | quit
+//!                               simulate device|stall|stall-hang|encoder | simulate sleep SECS | quit
 //!                               (without --script or --rpc, commands are read from stdin)
 //! Logs (libobs and the engine's own) always go to stderr, and so does the report of
 //! an unhandled exception (crash.rs; `crash` and the `crash` request cause one, for tests).
@@ -50,11 +50,15 @@
 //! thread for a given time, for tests, and `ping` is the light request the app
 //! sends after a clip request expired (A38). While the replay buffer or a session
 //! records, the frame watch (frames.rs) writes a line for each minute in which the encoder
-//! skipped more than 5% of the frames, and one when it is back at 5% or less (A37).
+//! skipped more than 5% of the frames, and one when it is back at 5% or less (A37), and
+//! finds the gap in the video that the PC leaves when it sleeps: the recording ends there
+//! and starts again (A41, gap.rs). `simulate sleep` and the `simulateSleep` request hold
+//! the video for a given time, for tests.
 //!
 //! `startSession` and `stopSession` record a whole session to one MP4 file, apart from
 //! the replay buffer (session.rs); `status` has the session being recorded, and the
-//! `session` notification says when its file is complete, with the error if one ended it.
+//! `session` notification says when its file is complete, with the error if one ended it, or
+//! with "gap" as the reason if a gap in the video did.
 //!
 //! libobs and its plugins come from Laurel's own OBS runtime, staged by
 //! tools/obs-runtime.py: the engine runs from `<runtime>\bin\64bit`, next to obs.dll.
@@ -72,6 +76,7 @@ macro_rules! log {
 
 mod crash;
 mod frames;
+mod gap;
 mod gpu;
 mod hang;
 mod health;
@@ -503,6 +508,7 @@ fn run(args: Args) -> Result<i32, String> {
         mic_noise: args.mic_noise,
         clips_dir: clips_dir.clone(),
         output_size: out,
+        fps: args.fps,
         canvas: args.base,
         record: args.record,
         start_paused: args.paused,
@@ -523,6 +529,10 @@ fn run(args: Args) -> Result<i32, String> {
         let own = tx.clone();
         session::when_ended(move || {
             let _ = own.send(rpc::Event::Own(SESSION_ENDED));
+        });
+        let own = tx.clone();
+        gap::when_found(move || {
+            let _ = own.send(rpc::Event::Own(GAP_FOUND));
         });
         let watch = health::start(rec.watched_outputs(), auto_adapter, move |problem| {
             let _ = tx.send(rpc::Event::Stop(problem));
@@ -572,8 +582,10 @@ fn run(args: Args) -> Result<i32, String> {
             problem = Some(p);
             break;
         }
-        // A session may have ended by an error since the last command.
+        // Since the last command, a session may have ended by an error, and the
+        // recording at a gap in the video.
         rec.follow_recording();
+        rec.recover();
         let mut parts = cmd.split_whitespace();
         match parts.next() {
             None => {}
@@ -581,13 +593,16 @@ fn run(args: Args) -> Result<i32, String> {
                 let secs: f64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1.0);
                 let wait = Duration::from_secs_f64(secs);
                 let until = Instant::now() + wait;
-                match problems.recv_timeout(wait) {
-                    Ok(p) => {
-                        problem = Some(p);
-                        break;
+                while problem.is_none() && Instant::now() < until {
+                    let step = until.saturating_duration_since(Instant::now()).min(Duration::from_millis(100));
+                    match problems.recv_timeout(step) {
+                        Ok(p) => problem = Some(p),
+                        Err(RecvTimeoutError::Disconnected) => std::thread::sleep(step),
+                        Err(RecvTimeoutError::Timeout) => rec.recover(),
                     }
-                    Err(RecvTimeoutError::Disconnected) => std::thread::sleep(until.saturating_duration_since(Instant::now())),
-                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                if problem.is_some() {
+                    break;
                 }
             }
             Some("save") => {
@@ -657,11 +672,17 @@ fn run(args: Args) -> Result<i32, String> {
             }
             Some("mics") => log!("[laurel] microphones: {}", microphone_list()),
             Some("crash") => crash::deliberate(),
-            Some("simulate") => {
-                if let Err(e) = health::simulate(parts.next().unwrap_or_default()) {
-                    log!("[laurel] {e}");
+            Some("simulate") => match parts.next().unwrap_or_default() {
+                "sleep" => {
+                    let secs = parts.next().and_then(|s| s.parse().ok()).unwrap_or(60);
+                    health::hold_video(Duration::from_secs(secs));
                 }
-            }
+                problem => {
+                    if let Err(e) = health::simulate(problem) {
+                        log!("[laurel] {e}");
+                    }
+                }
+            },
             Some("quit") => break,
             Some(other) => log!("[laurel] unknown command {other}"),
         }
@@ -697,6 +718,8 @@ fn game_json(game: Option<GameInfo>) -> Value {
 
 /// What the engine asks of itself when a session ended (rpc::Event::Own).
 const SESSION_ENDED: &str = "sessionEnded";
+/// And at a gap in the video, as when the PC sleeps (A41).
+const GAP_FOUND: &str = "gapFound";
 
 struct Dirs {
     clips: PathBuf,
@@ -769,6 +792,11 @@ fn serve_app(obs: &Obs, rec: &mut Recorder, args: &Args, dirs: &Dirs, events: st
             "simulateHealth" => {
                 let problem = params.get("problem").and_then(Value::as_str).unwrap_or_default();
                 health::simulate(problem).map(|_| json!({ "simulated": problem }))
+            }
+            // A41: the tests hold OBS's video thread for a time, as a PC that sleeps does.
+            "simulateSleep" => {
+                let secs = params.get("secs").and_then(Value::as_u64).unwrap_or(60);
+                Ok(json!({ "held": health::hold_video(Duration::from_secs(secs)).as_secs() }))
             }
             // A38: the app's light request after a clip request expired, answered as
             // soon as the request thread is free.
@@ -866,6 +894,11 @@ fn serve_app(obs: &Obs, rec: &mut Recorder, args: &Args, dirs: &Dirs, events: st
                 rec.follow_recording();
                 Ok(Value::Null)
             }
+            GAP_FOUND => telling_encoder(rec, |rec| {
+                rec.recover();
+                Ok(())
+            })
+            .map(|_| Value::Null),
             "shutdown" => return (Ok(Value::Null), rpc::Flow::Quit),
             other => Err(format!("method not found: {other}")),
         };

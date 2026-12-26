@@ -107,6 +107,11 @@ pub fn keep_or_discard(library: &Library, path: &str, recorded_ms: u64, game: Op
         file.to_path_buf()
     };
     mp4::probe(file).map_err(|e| left_out(file, format!("cannot be read: {e}")))?;
+    // Put past the video: one asked for on waking, before the engine ended the session
+    // (A41), or in the last second of a session that was interrupted.
+    if let Err(e) = library.end_markers_at(path, recorded_ms) {
+        log(&format!("session: the markers of {name} past its end stay there: {e}"));
+    }
     let path = in_the_library_folder(library, path).map_err(|(file, e)| left_out(&file, format!("is not in the library's folder: {e}")))?;
     let item = library.add(&path, game.map(String::from)).map_err(|e| left_out(Path::new(&path), format!("is not in the library: {e}")))?;
     library.settle_session(&path);

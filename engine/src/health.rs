@@ -143,6 +143,29 @@ pub fn simulate(kind: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The longest a test may hold the video thread.
+const HOLD_MAX: Duration = Duration::from_secs(600);
+
+/// Holds OBS's video thread for `held`, as a PC that sleeps does to it: OBS then counts
+/// all that time at once as late frames (A41). It holds the graphics context, which the
+/// video thread takes for each frame, on a thread of its own, so the requests go on being
+/// answered. The watch waits for the same context in `device_lost`, so it does not count
+/// the time as a recording without video (A25).
+pub fn hold_video(held: Duration) -> Duration {
+    let held = held.min(HOLD_MAX);
+    log!("[laurel] health: holding the video thread for {} s (test)", held.as_secs());
+    let thread = std::thread::Builder::new().name("laurel: held video".into()).spawn(move || unsafe {
+        ffi::obs_enter_graphics();
+        std::thread::sleep(held);
+        ffi::obs_leave_graphics();
+        log!("[laurel] health: the video thread goes on (test)");
+    });
+    if let Err(e) = thread {
+        log!("[laurel] health: no thread to hold the video: {e}");
+    }
+    held
+}
+
 /// Whether the shutdown should hang (the "stall-hang" test).
 pub fn hang_requested() -> bool {
     SIMULATED.load(Ordering::SeqCst) == SIM_STALL_HANG

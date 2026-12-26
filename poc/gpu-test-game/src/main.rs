@@ -43,6 +43,11 @@
 //!               opposite, from the next frame on, to find in a recording the moment
 //!               the line was written (the markers of a session); it also keeps the
 //!               display on, for a recording of hours; takes no value
+//!   --sound     with --flip-on-input: a short and very quiet tone at each turn of
+//!               the color, to compare the sound of a recording with its picture
+//!               (A41 of the stability tests); takes no value
+//!   --topmost   keep the window over the others, for a recording of the screen;
+//!               takes no value
 
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,7 +70,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CreateWindowExW, DefWindowProcW, DisableProcessWindowsGhosting, DispatchMessageW, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage,
-    CW_USEDEFAULT, IDC_ARROW, MSG, PM_REMOVE, WINDOW_EX_STYLE, WM_DESTROY, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CW_USEDEFAULT, IDC_ARROW, MSG, PM_REMOVE, WINDOW_EX_STYLE, WM_DESTROY, WM_QUIT, WNDCLASSEXW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const CLASS: &str = "LaurelGpuTestGame";
@@ -83,10 +88,47 @@ struct Options {
     drop_swap_chain: bool,
     busy_for: Duration,
     flip_on_input: bool,
+    sound: bool,
+    topmost: bool,
 }
 
 /// Whether the color is turned into its opposite (--flip-on-input).
 static FLIPPED: AtomicBool = AtomicBool::new(false);
+
+#[link(name = "winmm", kind = "raw-dylib")]
+extern "system" {
+    fn PlaySoundW(sound: *const u8, module: *const u8, flags: u32) -> i32;
+}
+
+/// Plays, without waiting for its end, the WAV in `sound`, which has to live for as long
+/// as the program (SND_ASYNC with SND_MEMORY, and no default sound).
+fn play(sound: &'static [u8]) {
+    const SND_ASYNC: u32 = 0x1;
+    const SND_NODEFAULT: u32 = 0x2;
+    const SND_MEMORY: u32 = 0x4;
+    unsafe { PlaySoundW(sound.as_ptr(), std::ptr::null(), SND_ASYNC | SND_NODEFAULT | SND_MEMORY) };
+}
+
+/// 100 ms of a tone of 1 kHz at 1.5% of the full volume, as a WAV of 16 bits.
+fn tone() -> Vec<u8> {
+    const RATE: u32 = 48_000;
+    let samples = (0..RATE / 10).map(|i| (f64::from(i) * 1000.0 * std::f64::consts::TAU / f64::from(RATE)).sin() * 0.015 * f64::from(i16::MAX));
+    let data: Vec<u8> = samples.flat_map(|s| (s as i16).to_le_bytes()).collect();
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + data.len() as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    // PCM, one channel.
+    wav.extend([1, 0, 1, 0]);
+    wav.extend(RATE.to_le_bytes());
+    wav.extend((RATE * 2).to_le_bytes());
+    // 2 bytes a sample, 16 bits.
+    wav.extend([2, 0, 16, 0]);
+    wav.extend(b"data");
+    wav.extend((data.len() as u32).to_le_bytes());
+    wav.extend(data);
+    wav
+}
 
 /// An option's value in seconds as a Duration; Duration rejects negative, NaN and infinite seconds.
 fn duration_arg(flag: &str, value: &str) -> Duration {
@@ -105,12 +147,22 @@ fn options() -> Options {
         drop_swap_chain: false,
         busy_for: Duration::ZERO,
         flip_on_input: false,
+        sound: false,
+        topmost: false,
     };
     let (mut pause_at, mut pause_for) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         if flag == "--drop-swap-chain" {
             o.drop_swap_chain = true;
+            continue;
+        }
+        if flag == "--topmost" {
+            o.topmost = true;
+            continue;
+        }
+        if flag == "--sound" {
+            o.sound = true;
             continue;
         }
         if flag == "--flip-on-input" {
@@ -232,7 +284,7 @@ fn main() -> Result<()> {
     unsafe { AdjustWindowRect(&mut frame, WS_OVERLAPPEDWINDOW, false)? };
     let hwnd = unsafe {
         CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            if o.topmost { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) },
             &class,
             &HSTRING::from(o.title.as_str()),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
@@ -256,9 +308,13 @@ fn main() -> Result<()> {
 
     if o.flip_on_input {
         unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
-        std::thread::spawn(|| {
+        let sound: Option<&'static [u8]> = o.sound.then(|| &*tone().leak());
+        std::thread::spawn(move || {
             for _ in std::io::stdin().lock().lines().map_while(std::result::Result::ok) {
                 FLIPPED.fetch_xor(true, Ordering::SeqCst);
+                if let Some(sound) = sound {
+                    play(sound);
+                }
                 println!("{} [gpu-test-game] color flipped", clock());
             }
         });

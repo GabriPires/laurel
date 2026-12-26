@@ -19,7 +19,7 @@ pub struct FrameCounts {
 impl FrameCounts {
     /// What the counters grew by since `start`, or None when one is lower: OBS
     /// zeroed them when the encoder started again.
-    fn since(self, start: FrameCounts) -> Option<FrameCounts> {
+    pub(crate) fn since(self, start: FrameCounts) -> Option<FrameCounts> {
         Some(FrameCounts {
             skipped: self.skipped.checked_sub(start.skipped)?,
             total: self.total.checked_sub(start.total)?,

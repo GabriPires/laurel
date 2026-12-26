@@ -14,9 +14,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use laurel_engine_core::obs_lines::{SessionLine, SESSION_OUTPUT};
-use laurel_engine_core::session::{Phase, SessionWatch, StartRequest};
+use laurel_engine_core::session::{End, Phase, SessionWatch, StartRequest};
 use serde_json::{json, Value};
 
+use crate::gap;
 use crate::obs::{ffi, note_stop_signal, uptime_ns, Data, Encoder, Output, WatchedOutput};
 
 /// What OBS's threads share with the recorder.
@@ -27,6 +28,9 @@ struct Shared {
     /// clock (os_gettime_ns); 0 before the first one.
     first_frame: AtomicU64,
     last_frame: AtomicU64,
+    /// The app's notification about a session that ended at a gap (A41), until the
+    /// recorder can start the next one, which the app asks for as soon as it is told.
+    held: Mutex<Option<Value>>,
 }
 
 /// The session's output being followed, for the lines OBS logs about its file.
@@ -134,6 +138,13 @@ impl SessionOutput {
         self.output().stop();
     }
 
+    /// Tells the app of the session that ended at a gap (A41), if one did.
+    pub fn tell_gap(&self) {
+        if let Some(told) = self.shared.held.lock().unwrap().take() {
+            crate::rpc::notify("session", told);
+        }
+    }
+
     /// The session for the app's `status`: `{ "path", "state": "recording" |
     /// "stopping", "recordedMs" }`, or null.
     pub fn json(&self) -> Value {
@@ -150,6 +161,7 @@ impl Drop for SessionOutput {
         // The end of the session comes first, so that the app is told of it, and the
         // output before what its callbacks point to.
         self.settle();
+        self.tell_gap();
         self.output = None;
         *FOLLOWED.lock().unwrap() = None;
     }
@@ -187,10 +199,14 @@ impl Drop for NewFile {
 }
 
 /// Each packet, right before the output gets it, on the encoder's thread. Only video
-/// packets have times.
-unsafe extern "C" fn on_packet(_output: *mut ffi::obs_output_t, _packet: *mut c_void, time: *mut ffi::encoder_packet_time, param: *mut c_void) {
-    let Some(time) = time.as_ref() else { return };
+/// packets have times. At a gap (A41) the output ends here, without this packet.
+unsafe extern "C" fn on_packet(output: *mut ffi::obs_output_t, _packet: *mut c_void, time: *mut ffi::encoder_packet_time, param: *mut c_void) {
     let shared = &*(param as *const Shared);
+    if gap::pending() && shared.watch.lock().unwrap().end_at_gap() {
+        gap::end(output);
+        return;
+    }
+    let Some(time) = time.as_ref() else { return };
     let _ = shared.first_frame.compare_exchange(0, time.cts, Ordering::Relaxed, Ordering::Relaxed);
     // B-frames come after the frame they are shown before.
     shared.last_frame.fetch_max(time.cts, Ordering::Relaxed);
@@ -213,13 +229,29 @@ pub fn write_error() -> Option<String> {
 /// A line OBS logged about the session's file, on the thread that logged it.
 pub fn on_line(line: &SessionLine) {
     let Some(shared) = FOLLOWED.lock().unwrap().clone() else { return };
-    let Some(ended) = shared.watch.lock().unwrap().line(line) else { return };
+    let mut watch = shared.watch.lock().unwrap();
+    let Some(ended) = watch.line(line) else { return };
     let recorded = shared.recorded_ms(Phase::Stopping);
-    match &ended.error {
-        None => log!("[laurel] session ended: {:.1} s in {}", recorded as f64 / 1000.0, ended.path),
-        Some(error) => log!("[laurel] session ended by an error after {:.1} s: {error} ({})", recorded as f64 / 1000.0, ended.path),
+    let secs = recorded as f64 / 1000.0;
+    let (error, reason) = match &ended.end {
+        End::Complete => (None, None),
+        End::Failed(why) => (Some(why), None),
+        End::Gap => (None, Some("gap")),
+    };
+    let told = json!({ "state": "ended", "path": ended.path, "recordedMs": recorded, "error": error, "reason": reason });
+    if ended.end == End::Gap {
+        // Before the watch says that the session ended, which the recorder waits for.
+        *shared.held.lock().unwrap() = Some(told);
+        drop(watch);
+        log!("[laurel] session ended by a gap in the video: {secs:.1} s in {}", ended.path);
+    } else {
+        drop(watch);
+        match error {
+            None => log!("[laurel] session ended: {secs:.1} s in {}", ended.path),
+            Some(error) => log!("[laurel] session ended by an error after {secs:.1} s: {error} ({})", ended.path),
+        }
+        crate::rpc::notify("session", told);
     }
-    crate::rpc::notify("session", json!({ "state": "ended", "path": ended.path, "recordedMs": recorded, "error": ended.error }));
     if let Some(handler) = ENDED.lock().unwrap().as_ref() {
         handler();
     }

@@ -40,7 +40,7 @@ use crate::clip::RequestError;
 use crate::games::{Catalog, GameId, UserGames, Verdict};
 use rules::{Apply, Change, Command, Detection, EngineStatus, HookCheck, RetryStep, Scan};
 
-pub use rules::{Active, AppWindow, Choices, Config, Mode, Screen, SCAN_EVERY};
+pub use rules::{Active, AppWindow, Choices, Config, Mode, Screen, SessionEnd, SCAN_EVERY};
 
 /// How long each request to the engine waits for its answer.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -193,10 +193,10 @@ impl<P: Platform, E: EngineLink, R: Reporter> Detector<P, E, R> {
     }
 
     /// The engine told that the session in the file `path` ended, with its file
-    /// complete, and the error that ended it, if any. Returns the session's game; None
-    /// for a file that is not of a session asked for here.
-    pub fn session_ended(&self, path: &str, error: Option<&str>) -> Option<GameId> {
-        let (game, commands) = self.detection().session_ended(path, error);
+    /// complete, and how. Returns the session's game; None for a file that is not of a
+    /// session asked for here.
+    pub fn session_ended(&self, path: &str, end: SessionEnd) -> Option<GameId> {
+        let (game, commands) = self.detection().session_ended(path, end);
         self.run(commands);
         game
     }

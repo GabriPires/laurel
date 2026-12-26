@@ -279,6 +279,28 @@ struct Session {
     recording: bool,
 }
 
+/// How a session ended, with its file complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionEnd<'a> {
+    /// As the engine was told to.
+    Complete,
+    /// By an error, or without the end of its video for one.
+    Failed(&'a str),
+    /// At a gap in the video of 10 s or more, as when the PC sleeps (A41).
+    Gap,
+}
+
+impl SessionEnd<'_> {
+    /// How the engine says that a session ended, in its "session" notification.
+    pub fn told(session: &Value) -> SessionEnd<'_> {
+        match session["error"].as_str() {
+            Some(why) => SessionEnd::Failed(why),
+            None if session["reason"] == "gap" => SessionEnd::Gap,
+            None => SessionEnd::Complete,
+        }
+    }
+}
+
 /// What [`Detection::apply`] asks of the engine: the target and recording state
 /// wanted, those the engine has, and the sessions to end and to start.
 #[derive(Clone, Debug, PartialEq)]
@@ -1024,14 +1046,18 @@ impl Detection {
     }
 
     /// The engine told that the session in the file `path` ended, with its file
-    /// complete, and the error that ended it, if any: the session's game, None for a
-    /// file that is not of a session, and what follows.
-    pub fn session_ended(&mut self, path: &str, error: Option<&str>) -> (Option<GameId>, Vec<Command>) {
+    /// complete, and how: the session's game, None for a file that is not of a session,
+    /// and what follows. After a gap (A41) the game, if it is still open, goes on in
+    /// another file; it is no failure, so nothing counts how many times.
+    pub fn session_ended(&mut self, path: &str, end: SessionEnd) -> (Option<GameId>, Vec<Command>) {
         let Some(session) = self.take_session(path) else { return (None, Vec::new()) };
-        let commands = match error {
-            Some(why) if session.recording => self.session_lost(&session.game, why),
-            Some(why) => vec![Command::Log(format!("session: the end of the one of {} was not recorded: {why}", session.game.name))],
-            None => Vec::new(),
+        let commands = match end {
+            SessionEnd::Failed(why) if session.recording => self.session_lost(&session.game, why),
+            SessionEnd::Failed(why) => vec![Command::Log(format!("session: the end of the one of {} was not recorded: {why}", session.game.name))],
+            SessionEnd::Gap if session.recording => {
+                vec![Command::Log(format!("session: the one of {} ended at a gap in the video, as when the PC sleeps", session.game.name)), Command::Apply]
+            }
+            SessionEnd::Complete | SessionEnd::Gap => Vec::new(),
         };
         (Some(session.game), commands)
     }

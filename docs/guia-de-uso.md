@@ -81,6 +81,7 @@ Em vez de guardar só os últimos segundos, o Laurel pode gravar cada jogo do co
 O que mais acaba com uma sessão, e deixa guardado o que já foi gravado:
 
 - **Ir para outro jogo** por mais de uns 30 segundos (ou só alguns, se o Laurel ainda não tiver conseguido a captura normal do primeiro): a sessão do primeiro termina, e a do segundo começa. Se você voltar, o primeiro ganha outro arquivo. Minimizar o jogo não termina a sessão.
+- **O PC dormir com o jogo aberto:** a sessão termina ali, sem o tempo em que ele dormiu. Ao acordar, começa outra, em outro arquivo.
 - **Desligar Gravar jogos,** mudar as configurações de vídeo ou voltar para **Só clipes**.
 - **O disco quase cheio,** com menos de 2 GB livres.
 - **Um erro na gravação:** um aviso aparece sobre o jogo. Conforme o erro, o Laurel começa outra sessão ou guarda só clipes até o jogo fechar.
